@@ -663,6 +663,8 @@ subsystem's standing honey-do list, independent of any one task.
 4. **Expose live balance to the narrator** — ✅ closed 2026-09-29: `budget_governor` narrator
    field now carries `live_balance` / `burned_today` / `burn_allowance` (capped scalars; velocity
    from Neon history, allowance from the normal-month rule clamped floor $1 / cap $5).
+   Since 2026-12-01 the cap is $8.50 and the pace is (target $150 − spent this period) ÷ days left;
+   the values are named constants in `scripts/helix_balance_scraper.py`.
 5. **Fix the metering honesty gap** — pre-flight with a real cost estimate (tokens × price),
    not fixed $0.01 (G4); remove or revive the dead WASM first-hop (G5); repair or retire the
    broken HTTP reconciliation scripts (G7); wire or delete the zombie `VirtualBudgetManager` /

@@ -6,6 +6,9 @@ All notable changes to Mecris are documented here.
 
 ### Changed
 
+- **The Helix daily allowance steers toward a monthly spend target.** The pace was the $100 grant divided by the days left in the period, whatever had already been spent. It is now what is still to spend, divided by the days left: `(HELIX_SPEND_TARGET − spent this period) ÷ days left`. Spend this period is every drop between balance readings since the wallet's period start, so the grant itself is not counted. The target is $150 (owner decision, 2026-12-01) and the $100 grant is the least to spend. `get_helix_balance_status` also reports `spent_this_period`, `spend_target`, `monthly_floor` and `floor_remaining`. With no balance history for the period, the old pace applies.
+- **The Helix burn cap is $8.50, and the code says so.** It was $5 in code and $6 in a local `.env` since 2026-11-17. The cap, the target, the grant and the floor are named constants in `scripts/helix_balance_scraper.py`, each with its date and reason; the env vars still override them.
+
 - **The Claude Beeminder goal uses the odometer's own reset** (#390). Each reading is pushed as that week's percentage, as Claude reports it. At a weekly reset a `0` datapoint with `@TARE` in the comment goes first, timestamped at the reset, which is how Beeminder odometer goals start over. Before this, Mecris kept its own running total (each week's peak, added up) and pushed that. The tare is sent with every push of the week under one request id, so a tare that failed is retried, and a reading is held back if its tare cannot be sent. `BeeminderClient.add_datapoint` takes an optional `timestamp`.
 
 ### Fixed
