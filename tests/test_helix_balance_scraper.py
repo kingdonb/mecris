@@ -424,3 +424,13 @@ def test_burn_cap_env_overrides_the_default(monkeypatch):
     assert s._cap() == s.HELIX_BURN_CAP_DEFAULT == 8.5
     monkeypatch.setenv("HELIX_BURN_CAP", "7.5")
     assert s._cap() == 7.5
+
+
+def test_spend_stands_when_only_the_newest_reading_is_unreadable(monkeypatch):
+    """CI caught this: a failed newest-reading lookup must not void the logged spend."""
+    def boom(user_id):
+        raise RuntimeError("neon down")
+
+    monkeypatch.setattr(scr, "burned_since", lambda user_id, start: 12.5)
+    monkeypatch.setattr(scr, "_fetch_last_ok_row", boom)
+    assert scr.spent_this_period("u", {"balance": 600.0, "period_start": NOW.timestamp()}) == 12.5

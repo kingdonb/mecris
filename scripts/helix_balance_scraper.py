@@ -173,19 +173,23 @@ def spent_this_period(user_id: str, wallet: Optional[Dict[str, Any]],
     """Helix spend since the wallet's period start: the one number both the
     daily pace and the budget status use. It is the logged drops (burned_since)
     plus the drop from the newest logged reading to the live wallet. None when
-    the wallet or the log cannot be read."""
+    the wallet or the log cannot be read; if only the newest reading cannot be
+    read, the logged drops stand alone."""
     if not wallet or not wallet.get("period_start"):
         return None
     start = datetime.fromtimestamp(float(wallet["period_start"]), timezone.utc)
     try:
         spent = burned_since(user_id, start)
-        if spent is None:
-            return None
-        if last is None:
-            last = _fetch_last_ok_row(user_id)
     except Exception as exc:
         logger.debug("helix spend-so-far unavailable: %s", exc)
         return None
+    if spent is None:
+        return None
+    if last is None:
+        try:
+            last = _fetch_last_ok_row(user_id)
+        except Exception as exc:
+            logger.debug("helix newest reading unavailable: %s", exc)
     if last and wallet.get("balance") is not None:
         spent += max(0.0, last["balance"] - float(wallet["balance"]))
     return round(spent, 4)

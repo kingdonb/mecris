@@ -164,6 +164,7 @@ def test_get_budget_status_reads_the_wallet_period_for_a_helix_grant(monkeypatch
         seen["args"] = (user_id, start)
         return 12.5
     monkeypatch.setattr(helix_balance_scraper, "burned_since", burned)
+    monkeypatch.setattr(helix_balance_scraper, "_fetch_last_ok_row", lambda user_id: None)
     monkeypatch.setenv("HELIX_TARGET_BALANCE", "500")
     monkeypatch.setenv("HELIX_TARGET_DATE", "2099-12-31")
     tracker, conn = _tracker(dict(HELIX_ROW))
