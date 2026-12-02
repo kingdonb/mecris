@@ -57,6 +57,95 @@ def test_unknown_balance_yields_unknown_velocity():
     assert s["burned_today"] is None
 
 
+# --- spend target (owner decision 2026-12-01): steer toward $150, floor $100 ---
+
+def test_owner_defaults_are_named_constants(monkeypatch):
+    for var in ("HELIX_MONTHLY_GRANT", "HELIX_SPEND_TARGET", "HELIX_BURN_CAP", "HELIX_BURN_FLOOR"):
+        monkeypatch.delenv(var, raising=False)
+    assert scr.HELIX_MONTHLY_GRANT_DEFAULT == 100.0
+    assert scr.HELIX_SPEND_TARGET_DEFAULT == 150.0
+    assert scr.HELIX_BURN_CAP_DEFAULT == 8.5
+    assert (scr._grant(), scr._target(), scr._cap()) == (100.0, 150.0, 8.5)
+
+
+def test_pace_steers_toward_target_using_spend_so_far():
+    # 2026-12-01 live shape: $46.05 spent, 16 days left, target $150 -> $6.50/day
+    s = scalars(period_end_ts=NOW.timestamp() + 16 * 86400, spent_this_period=46.05,
+                target=150.0, cap=8.5)
+    assert s["pump_pace"] == round((150 - 46.05) / 16, 2) == 6.5
+    assert s["burn_allowance"] == 6.5
+    assert s["spent_this_period"] == 46.05
+    assert s["spend_target"] == 150.0
+    assert s["monthly_floor"] == 100.0
+    assert s["floor_remaining"] == 53.95
+
+
+def test_falling_behind_raises_pace_until_the_cap_refuses():
+    # $20 spent with 10 days left -> needs $13/day; the cap holds the number at 8.5
+    s = scalars(period_end_ts=NOW.timestamp() + 10 * 86400, spent_this_period=20.0,
+                target=150.0, cap=8.5)
+    assert s["pump_pace"] == 13.0
+    assert s["burn_allowance"] == 8.5
+
+
+def test_target_reached_falls_back_to_the_floor():
+    s = scalars(period_end_ts=NOW.timestamp() + 5 * 86400, spent_this_period=162.0,
+                target=150.0, cap=8.5)
+    assert s["pump_pace"] == 0.0
+    assert s["burn_allowance"] == 1.0  # keep-the-pulse floor
+    assert s["floor_remaining"] == 0.0
+
+
+def test_unknown_spend_keeps_the_grant_pace():
+    # No history to measure spend from: the old grant / days_left pace stands.
+    s = scalars(spent_this_period=None, target=150.0)
+    assert s["pump_pace"] == round(100 / 28, 2)
+    assert s["spent_this_period"] is None
+    assert s["floor_remaining"] is None
+
+
+def test_scalars_reader_measures_spend_since_the_grant(monkeypatch):
+    period_start = NOW.timestamp() - 14 * 86400
+    seen = {}
+
+    def fake_burned_since(user_id, start):
+        seen["since"] = start.timestamp()
+        return 44.72  # decreases between logged readings since the grant
+
+    monkeypatch.setattr(scr, "burned_since", fake_burned_since)
+    monkeypatch.setattr(scr, "_fetch_last_ok_row", lambda uid: {
+        "ts": NOW, "day": "2026-09-19", "balance": 587.21, "pushed_value": None})
+    monkeypatch.setattr(scr, "_fetch_start_of_day_balance", lambda uid, day: 587.83)
+    monkeypatch.setattr("scripts.helix_billing.get_wallet", lambda: {
+        "balance": 585.88, "period_start": period_start,
+        "period_end": datetime.now(timezone.utc).timestamp() + 16 * 86400})
+    for var in ("HELIX_MONTHLY_GRANT", "HELIX_SPEND_TARGET", "HELIX_BURN_CAP", "HELIX_BURN_FLOOR"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(scr, "_env_loaded", True)
+
+    s = scr.get_helix_scalars_sync("u")
+    assert seen["since"] == period_start
+    # logged decreases + the drop from the last logged row to the live wallet
+    assert s["spent_this_period"] == round(44.72 + (587.21 - 585.88), 2)
+    assert s["pump_pace"] == round((150 - s["spent_this_period"]) / 16, 2)
+
+
+def test_scalars_reader_survives_missing_spend_history(monkeypatch):
+    def boom(user_id, start):
+        raise RuntimeError("neon down")
+
+    monkeypatch.setattr(scr, "burned_since", boom)
+    monkeypatch.setattr(scr, "_fetch_last_ok_row", lambda uid: None)
+    monkeypatch.setattr(scr, "_fetch_start_of_day_balance", lambda uid, day: None)
+    monkeypatch.setattr("scripts.helix_billing.get_wallet", lambda: {
+        "balance": 585.88, "period_start": NOW.timestamp(),
+        "period_end": datetime.now(timezone.utc).timestamp() + 16 * 86400})
+    monkeypatch.setattr(scr, "_env_loaded", True)
+    s = scr.get_helix_scalars_sync("u")
+    assert s["spent_this_period"] is None
+    assert s["live_balance"] == 585.88
+
+
 # ---------------------------------------------------------------------------
 # C1b — sync: change-gated straight copy (§4 push contract)
 # ---------------------------------------------------------------------------
@@ -328,11 +417,10 @@ def test_balance_dark_alert_inserts_date_column(monkeypatch):
     assert "date" in cols
 
 
-def test_burn_cap_default_is_six(monkeypatch):
-    """The owner raised the cap from $5 to $6 on 2026-11-17 (#393); the code says so."""
+def test_burn_cap_env_overrides_the_default(monkeypatch):
+    """The code states the owner's cap ($8.50 since 2026-12-01); the env var overrides it."""
     from scripts import helix_balance_scraper as s
     monkeypatch.delenv("HELIX_BURN_CAP", raising=False)
-    assert s.HELIX_BURN_CAP_DEFAULT == 6.0
-    assert s._cap() == 6.0
+    assert s._cap() == s.HELIX_BURN_CAP_DEFAULT == 8.5
     monkeypatch.setenv("HELIX_BURN_CAP", "7.5")
     assert s._cap() == 7.5

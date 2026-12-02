@@ -8,7 +8,8 @@ from the wallet's own period and the helix_balance_log.
 
 Idempotent: the constraint is dropped if present and added again with the
 wider list, in one transaction. No rows change. Converting the live row is a
-separate update_budget call (source_type='helix_grant', total_budget=100).
+separate update_budget call (source_type='helix_grant'); the total, remaining
+and period dates are then filled in from the wallet on each read.
 
 Run: python scripts/migrate_v11_helix_grant_budget.py   (needs NEON_DB_URL)
 """

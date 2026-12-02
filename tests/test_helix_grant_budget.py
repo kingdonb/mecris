@@ -171,7 +171,9 @@ def test_get_budget_status_reads_the_wallet_period_for_a_helix_grant(monkeypatch
         status = tracker.get_budget_status("test-user")
     assert status["source_type"] == "helix_grant"
     assert status["period_start"] == "2026-11-17" and status["period_end"] == "2026-12-17"
-    assert status["used_budget"] == 12.5 and status["remaining_budget"] == 87.5
+    # tracked against the owner's $150 spend target; the $100 grant is the minimum
+    assert status["total_budget"] == 150.0 and status["monthly_floor"] == 100.0
+    assert status["used_budget"] == 12.5 and status["remaining_budget"] == 137.5
     assert status["period_expired"] is False  # the stored 2026-10-07 end is not used
     assert seen["args"] == ("test-user", START)
     assert status["target"]["balance"] == 500.0
@@ -233,3 +235,126 @@ def test_unknown_helix_budget_phrase():
     sys.modules.pop("mcp_server", None)
     assert phrase == "Budget: Helix grant (wallet unavailable)"
     assert rec is None
+
+
+# --- the monthly spend target (owner decision 2026-12-01: $150, at least $100) ---
+
+DEC1 = datetime(2026, 12, 1, 23, 0, tzinfo=UTC)  # 16 days to the 12-17 grant
+
+
+def test_spend_target_is_the_total_and_the_grant_is_the_floor():
+    out = evaluate(spend_target=150.0, burned=46.65, now=DEC1)
+    assert out["total_budget"] == 150.0
+    assert out["remaining_budget"] == 103.35
+    assert out["monthly_floor"] == 100.0
+    assert out["floor_remaining"] == 53.35
+    assert out["days_remaining"] == 16
+    assert out["spend_pace_per_day"] == round(103.35 / 16, 2) == 6.46
+    assert out["alerts"] == [] and out["budget_health"] == "GOOD"
+
+
+def test_past_the_floor_and_past_the_target():
+    out = evaluate(spend_target=150.0, burned=120.0, now=DEC1)
+    assert out["floor_remaining"] == 0.0 and out["spend_pace_per_day"] == round(30 / 16, 2)
+    out = evaluate(spend_target=150.0, burned=170.0, now=DEC1)
+    assert out["remaining_budget"] == 0.0 and out["spend_pace_per_day"] == 0.0
+    assert out["alerts"] == []
+
+
+def test_balance_target_still_counts_real_grants_not_the_spend_target():
+    # the $100 grant, not the $150 target, is what lands on 12-17
+    with_target = evaluate(spend_target=150.0, target_balance=500.0,
+                           target_date=datetime(2026, 12, 31, tzinfo=UTC).date())
+    without = evaluate(target_balance=500.0, target_date=datetime(2026, 12, 31, tzinfo=UTC).date())
+    assert with_target["target_pace_per_day"] == without["target_pace_per_day"]
+
+
+def test_unknown_spend_has_no_pace():
+    out = evaluate(spend_target=150.0, burned=None)
+    assert out["spend_pace_per_day"] is None and out["floor_remaining"] is None
+
+
+def _helix_text(status, **env):
+    import sys
+    from unittest.mock import patch
+    sys.modules.pop("mcp_server", None)
+    with patch.dict("os.environ", {"NEON_DB_URL": "postgres://fake", **env}), patch("psycopg2.connect"):
+        import mcp_server
+        out = mcp_server._helix_budget_text(status)
+    sys.modules.pop("mcp_server", None)
+    return out
+
+
+def test_phrase_and_recommendation_for_the_spend_target():
+    phrase, rec = _helix_text(evaluate(spend_target=150.0, burned=46.65, balance=585.27, now=DEC1))
+    assert phrase == "Budget: Helix $46.65 of $150 used this period, 16 days to the next grant (balance $585.27)"
+    assert rec == "💸 Helix: about $6.46/day reaches $150 by 2026-12-17 ($53.35 to go to the $100 minimum)"
+
+
+def test_recommendation_says_when_the_minimum_is_met_and_flags_the_cap():
+    _, rec = _helix_text(evaluate(spend_target=150.0, burned=120.0, now=DEC1), HELIX_BURN_CAP="1.5")
+    assert rec == ("💸 Helix: about $1.88/day reaches $150 by 2026-12-17 (the $100 minimum is met; "
+                   "above the $1.50/day burn cap; raise HELIX_BURN_CAP to allow it)")
+
+
+def test_no_recommendation_once_the_target_is_reached():
+    _, rec = _helix_text(evaluate(spend_target=150.0, burned=151.0, now=DEC1))
+    assert rec is None
+
+
+def test_status_counts_the_drop_since_the_last_logged_reading(monkeypatch):
+    from unittest.mock import patch
+    from scripts import helix_billing, helix_balance_scraper
+    monkeypatch.setattr(helix_billing, "get_wallet", lambda force=False: {
+        "balance": 585.27, "period_start": START.timestamp(), "period_end": END.timestamp()})
+    monkeypatch.setattr(helix_balance_scraper, "burned_since", lambda user_id, start: 44.72)
+    monkeypatch.setattr(helix_balance_scraper, "_fetch_last_ok_row", lambda user_id: {
+        "ts": NOW, "day": "2026-12-01", "balance": 587.21, "pushed_value": None})
+    tracker, conn = _tracker(dict(HELIX_ROW))
+    with patch("psycopg2.connect", return_value=conn):
+        status = tracker.get_budget_status("test-user")
+    assert status["used_budget"] == 46.66  # 44.72 logged + 1.94 since the last reading
+
+
+def test_status_writes_the_live_numbers_back_for_the_column_readers(monkeypatch):
+    """Spin and the web dashboard read budget_tracking.remaining_budget directly."""
+    from unittest.mock import patch
+    from scripts import helix_billing, helix_balance_scraper
+    monkeypatch.setattr(helix_billing, "get_wallet", lambda force=False: {
+        "balance": 585.27, "period_start": START.timestamp(), "period_end": END.timestamp()})
+    monkeypatch.setattr(helix_balance_scraper, "burned_since", lambda user_id, start: 46.65)
+    monkeypatch.setattr(helix_balance_scraper, "_fetch_last_ok_row", lambda user_id: None)
+    tracker, conn = _tracker(dict(HELIX_ROW))
+    cur = conn.cursor.return_value.__enter__.return_value
+    with patch("psycopg2.connect", return_value=conn):
+        tracker.get_budget_status("test-user")
+    updates = [c for c in cur.execute.call_args_list if c.args[0].lstrip().upper().startswith("UPDATE BUDGET_TRACKING")]
+    assert len(updates) == 1
+    assert updates[0].args[1][:4] == (150.0, 103.35, "2026-11-17", "2026-12-17")
+
+
+def test_status_does_not_write_when_nothing_changed(monkeypatch):
+    from unittest.mock import patch
+    from scripts import helix_billing, helix_balance_scraper
+    monkeypatch.setattr(helix_billing, "get_wallet", lambda force=False: {
+        "balance": 585.27, "period_start": START.timestamp(), "period_end": END.timestamp()})
+    monkeypatch.setattr(helix_balance_scraper, "burned_since", lambda user_id, start: 46.65)
+    monkeypatch.setattr(helix_balance_scraper, "_fetch_last_ok_row", lambda user_id: None)
+    row = dict(HELIX_ROW, total_budget=150.0, remaining_budget=103.35,
+               budget_period_start="2026-11-17", budget_period_end="2026-12-17")
+    tracker, conn = _tracker(row)
+    cur = conn.cursor.return_value.__enter__.return_value
+    with patch("psycopg2.connect", return_value=conn):
+        tracker.get_budget_status("test-user")
+    assert not [c for c in cur.execute.call_args_list if "UPDATE" in c.args[0].upper()]
+
+
+def test_no_wallet_leaves_the_stored_row_alone(monkeypatch):
+    from unittest.mock import patch
+    from scripts import helix_billing
+    monkeypatch.setattr(helix_billing, "get_wallet", lambda force=False: None)
+    tracker, conn = _tracker(dict(HELIX_ROW))
+    cur = conn.cursor.return_value.__enter__.return_value
+    with patch("psycopg2.connect", return_value=conn):
+        tracker.get_budget_status("test-user")
+    assert not [c for c in cur.execute.call_args_list if "UPDATE" in c.args[0].upper()]
