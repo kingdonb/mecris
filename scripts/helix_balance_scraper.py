@@ -104,16 +104,41 @@ def provision_helix_token(user_id: str) -> bool:
         return False
 
 
+# ---- Owner-set operating values. The code states the decision; an env var of
+# ---- the same name (minus _DEFAULT) overrides it for one machine. ----
+
+# The monthly grant, and the least that must be spent each period: spend below
+# this is credit left unused. Lands on the 17th (wallet period start).
+HELIX_MONTHLY_GRANT_DEFAULT = 100.0
+
+# What the pace steers toward each period. Owner decision 2026-12-01: aim for
+# $150/month, spread evenly over the days left, so the banked balance (about
+# $585 that day) comes down about $50 a month on top of the grant.
+HELIX_SPEND_TARGET_DEFAULT = 150.0
+
+# Ceiling on one day's allowance. $5 at first; the owner raised it to $6 on
+# 2026-11-17 and to $8.50 on 2026-12-01, because the $150 target needed $6.50 a
+# day with 16 days left and a day or two behind pushes that higher.
+HELIX_BURN_CAP_DEFAULT = 8.5
+
+# Keep-the-pulse floor (the Beeminder road's ~$1/day pressure).
+HELIX_BURN_FLOOR_DEFAULT = 1.0
+
+
 def _grant() -> float:
-    return float(os.getenv("HELIX_MONTHLY_GRANT", "100"))
+    return float(os.getenv("HELIX_MONTHLY_GRANT", HELIX_MONTHLY_GRANT_DEFAULT))
+
+
+def _target() -> float:
+    return float(os.getenv("HELIX_SPEND_TARGET", HELIX_SPEND_TARGET_DEFAULT))
 
 
 def _cap() -> float:
-    return float(os.getenv("HELIX_BURN_CAP", "5"))
+    return float(os.getenv("HELIX_BURN_CAP", HELIX_BURN_CAP_DEFAULT))
 
 
 def _floor() -> float:
-    return float(os.getenv("HELIX_BURN_FLOOR", "1"))
+    return float(os.getenv("HELIX_BURN_FLOOR", HELIX_BURN_FLOOR_DEFAULT))
 
 
 def _daystamp(dt: Optional[datetime] = None) -> str:
@@ -135,6 +160,8 @@ def compute_scalars(
     cap: Optional[float] = None,
     floor: Optional[float] = None,
     now: Optional[datetime] = None,
+    spent_this_period: Optional[float] = None,  # host-measured spend since the grant
+    target: Optional[float] = None,
 ) -> Dict[str, Any]:
     """The three scalars (R7): live_balance / burned_today / burn_allowance.
 
@@ -142,9 +169,15 @@ def compute_scalars(
     The cap is the know-better gate: it refuses top-up day's ≈$100 *number*,
     not the work — the day degrades to an ordinary day. Operator may raise the
     cap; the machine never does.
+
+    pump_pace is what is still to spend this period, spread evenly over the
+    days left: (target - spent_this_period) / days_left, never below zero. So a
+    slow day raises tomorrow's pace and a heavy one lowers it. When the spend
+    so far is unknown, it is grant / days_left.
     """
     now = now or datetime.now(timezone.utc)
     grant = _grant() if grant is None else grant
+    target = _target() if target is None else target
     cap = _cap() if cap is None else cap
     floor = _floor() if floor is None else floor
 
@@ -162,7 +195,10 @@ def compute_scalars(
     pump_pace: Optional[float] = None
     if period_end_ts:
         days_left = max(1, math.ceil((period_end_ts - now.timestamp()) / 86400))
-        pump_pace = grant / days_left
+        if spent_this_period is not None:
+            pump_pace = max(0.0, target - spent_this_period) / days_left
+        else:
+            pump_pace = grant / days_left
 
     required_today = max(
         pump_pace if pump_pace is not None else 0.0,
@@ -179,6 +215,11 @@ def compute_scalars(
         "days_left_in_period": days_left,
         "pump_pace": round(pump_pace, 2) if pump_pace is not None else None,
         "beeminder_tempo_used": beeminder_required_today,
+        "spent_this_period": round(spent_this_period, 2) if spent_this_period is not None else None,
+        "spend_target": target,
+        "monthly_floor": grant,
+        "floor_remaining": (round(max(0.0, grant - spent_this_period), 2)
+                            if spent_this_period is not None else None),
     }
 
 
@@ -248,6 +289,31 @@ def _fetch_start_of_day_balance(user_id: str, day: str) -> Optional[float]:
             )
             row = cur.fetchone()
     return float(row[0]) if row else None
+
+
+def _fetch_logged_spend_since(user_id: str, since_ts: float) -> Optional[float]:
+    """Dollars spent since since_ts (epoch seconds), from the balance log.
+
+    Adds up every drop between one ok reading and the next. A rise is a grant
+    or top-up and is left out, so the number is spend, not net balance change.
+    None when there are no readings in the window.
+    """
+    url = _neon_url()
+    if not url or psycopg2 is None:
+        return None
+    with psycopg2.connect(url) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT COALESCE(SUM(GREATEST(prev - balance, 0)), 0), COUNT(*) FROM ("
+                "SELECT balance, LAG(balance) OVER (ORDER BY ts) AS prev "
+                "FROM helix_balance_log "
+                "WHERE user_id = %s AND fetch_status = 'ok' AND ts >= to_timestamp(%s)) q",
+                (user_id, since_ts),
+            )
+            row = cur.fetchone()
+    if not row or not row[1]:
+        return None
+    return float(row[0])
 
 
 def _insert_row(user_id: str, *, day: str, balance: Optional[float], delta: Optional[float],
@@ -444,8 +510,19 @@ def get_helix_scalars_sync(user_id: str,
     sod = _fetch_start_of_day_balance(user_id, day)
     # C1a normalizes the raw API keys to period_start/period_end
     period_end = wallet.get("period_end") if wallet else None
+    period_start = wallet.get("period_start") if wallet else None
+    spent: Optional[float] = None
+    if period_start:
+        try:
+            spent = _fetch_logged_spend_since(user_id, float(period_start))
+        except Exception as exc:  # the pace falls back to grant / days_left
+            logger.debug("helix spend-so-far unavailable: %s", exc)
+        if spent is not None and last and balance is not None:
+            # the drop from the newest logged reading to the live wallet
+            spent += max(0.0, last["balance"] - balance)
     scalars = compute_scalars(balance, sod, float(period_end) if period_end else None,
-                              beeminder_required_today=beeminder_required_today)
+                              beeminder_required_today=beeminder_required_today,
+                              spent_this_period=spent)
     if wallet:
         scalars["balance_source"] = "live (wallet)"
     elif last:
