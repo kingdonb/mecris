@@ -471,7 +471,7 @@ required_today    = max( pump_pace,                   # pump-side: normal-month 
                          beeminder_required_today,    # road pressure: ≈$1 pace, or deficit
                          1.00 )                       # keep-the-pulse floor
 allowed_today     = min( envelope_allowance,          # anti-binge backstop (advisory → G4)
-                         cap,                         # know-better sanity ceiling ≈$5
+                         cap,                         # know-better sanity ceiling $6 (was $5 until 2026-11-17)
                          required_today )
 ```
 

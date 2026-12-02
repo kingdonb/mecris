@@ -116,8 +116,9 @@ HELIX_MONTHLY_GRANT_DEFAULT = 100.0
 # $585 that day) comes down about $50 a month on top of the grant.
 HELIX_SPEND_TARGET_DEFAULT = 150.0
 
-# Ceiling on one day's allowance. $5 at first; the owner raised it to $6 on
-# 2026-11-17 and to $8.50 on 2026-12-01, because the $150 target needed $6.50 a
+# The know-better ceiling on one day's allowance. A human raises it; the
+# machine never does. $5 at first; the owner raised it to $6 on 2026-11-17
+# (#393 spend-down) and to $8.50 on 2026-12-01, because the $150 target needed $6.50 a
 # day with 16 days left and a day or two behind pushes that higher.
 HELIX_BURN_CAP_DEFAULT = 8.5
 
@@ -139,6 +140,59 @@ def _cap() -> float:
 
 def _floor() -> float:
     return float(os.getenv("HELIX_BURN_FLOOR", HELIX_BURN_FLOOR_DEFAULT))
+
+
+def sum_burn(balances: List[float]) -> float:
+    """What a run of balance readings (oldest first) spent: the drops added up.
+    A rise is a grant or top-up landing, never negative spend (#393)."""
+    return round(sum(max(0.0, a - b) for a, b in zip(balances, balances[1:])), 4)
+
+
+def burned_since(user_id: str, start: datetime) -> Optional[float]:
+    """Helix spend since `start`, from the ok readings in the Neon log: the last
+    reading before `start` is the baseline. None when there is no database (#393)."""
+    url = _neon_url()
+    if not url or psycopg2 is None:
+        return None
+    with psycopg2.connect(url) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "(SELECT ts, balance FROM helix_balance_log WHERE user_id = %s AND fetch_status = 'ok' "
+                " AND ts < %s ORDER BY ts DESC LIMIT 1) "
+                "UNION ALL "
+                "(SELECT ts, balance FROM helix_balance_log WHERE user_id = %s AND fetch_status = 'ok' "
+                " AND ts >= %s ORDER BY ts ASC)",
+                (user_id, start, user_id, start),
+            )
+            rows = sorted(cur.fetchall(), key=lambda r: r[0])
+    return sum_burn([float(r[1]) for r in rows if r[1] is not None])
+
+
+def spent_this_period(user_id: str, wallet: Optional[Dict[str, Any]],
+                      last: Optional[Dict[str, Any]] = None) -> Optional[float]:
+    """Helix spend since the wallet's period start: the one number both the
+    daily pace and the budget status use. It is the logged drops (burned_since)
+    plus the drop from the newest logged reading to the live wallet. None when
+    the wallet or the log cannot be read; if only the newest reading cannot be
+    read, the logged drops stand alone."""
+    if not wallet or not wallet.get("period_start"):
+        return None
+    start = datetime.fromtimestamp(float(wallet["period_start"]), timezone.utc)
+    try:
+        spent = burned_since(user_id, start)
+    except Exception as exc:
+        logger.debug("helix spend-so-far unavailable: %s", exc)
+        return None
+    if spent is None:
+        return None
+    if last is None:
+        try:
+            last = _fetch_last_ok_row(user_id)
+        except Exception as exc:
+            logger.debug("helix newest reading unavailable: %s", exc)
+    if last and wallet.get("balance") is not None:
+        spent += max(0.0, last["balance"] - float(wallet["balance"]))
+    return round(spent, 4)
 
 
 def _daystamp(dt: Optional[datetime] = None) -> str:
@@ -289,31 +343,6 @@ def _fetch_start_of_day_balance(user_id: str, day: str) -> Optional[float]:
             )
             row = cur.fetchone()
     return float(row[0]) if row else None
-
-
-def _fetch_logged_spend_since(user_id: str, since_ts: float) -> Optional[float]:
-    """Dollars spent since since_ts (epoch seconds), from the balance log.
-
-    Adds up every drop between one ok reading and the next. A rise is a grant
-    or top-up and is left out, so the number is spend, not net balance change.
-    None when there are no readings in the window.
-    """
-    url = _neon_url()
-    if not url or psycopg2 is None:
-        return None
-    with psycopg2.connect(url) as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                "SELECT COALESCE(SUM(GREATEST(prev - balance, 0)), 0), COUNT(*) FROM ("
-                "SELECT balance, LAG(balance) OVER (ORDER BY ts) AS prev "
-                "FROM helix_balance_log "
-                "WHERE user_id = %s AND fetch_status = 'ok' AND ts >= to_timestamp(%s)) q",
-                (user_id, since_ts),
-            )
-            row = cur.fetchone()
-    if not row or not row[1]:
-        return None
-    return float(row[0])
 
 
 def _insert_row(user_id: str, *, day: str, balance: Optional[float], delta: Optional[float],
@@ -510,16 +539,8 @@ def get_helix_scalars_sync(user_id: str,
     sod = _fetch_start_of_day_balance(user_id, day)
     # C1a normalizes the raw API keys to period_start/period_end
     period_end = wallet.get("period_end") if wallet else None
-    period_start = wallet.get("period_start") if wallet else None
-    spent: Optional[float] = None
-    if period_start:
-        try:
-            spent = _fetch_logged_spend_since(user_id, float(period_start))
-        except Exception as exc:  # the pace falls back to grant / days_left
-            logger.debug("helix spend-so-far unavailable: %s", exc)
-        if spent is not None and last and balance is not None:
-            # the drop from the newest logged reading to the live wallet
-            spent += max(0.0, last["balance"] - balance)
+    # unknown spend: the pace falls back to grant / days_left
+    spent = spent_this_period(user_id, wallet, last)
     scalars = compute_scalars(balance, sod, float(period_end) if period_end else None,
                               beeminder_required_today=beeminder_required_today,
                               spent_this_period=spent)

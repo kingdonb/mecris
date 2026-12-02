@@ -108,11 +108,11 @@ def test_scalars_reader_measures_spend_since_the_grant(monkeypatch):
     period_start = NOW.timestamp() - 14 * 86400
     seen = {}
 
-    def fake_logged_spend(user_id, since_ts):
-        seen["since"] = since_ts
+    def fake_burned_since(user_id, start):
+        seen["since"] = start.timestamp()
         return 44.72  # decreases between logged readings since the grant
 
-    monkeypatch.setattr(scr, "_fetch_logged_spend_since", fake_logged_spend)
+    monkeypatch.setattr(scr, "burned_since", fake_burned_since)
     monkeypatch.setattr(scr, "_fetch_last_ok_row", lambda uid: {
         "ts": NOW, "day": "2026-09-19", "balance": 587.21, "pushed_value": None})
     monkeypatch.setattr(scr, "_fetch_start_of_day_balance", lambda uid, day: 587.83)
@@ -131,10 +131,10 @@ def test_scalars_reader_measures_spend_since_the_grant(monkeypatch):
 
 
 def test_scalars_reader_survives_missing_spend_history(monkeypatch):
-    def boom(user_id, since_ts):
+    def boom(user_id, start):
         raise RuntimeError("neon down")
 
-    monkeypatch.setattr(scr, "_fetch_logged_spend_since", boom)
+    monkeypatch.setattr(scr, "burned_since", boom)
     monkeypatch.setattr(scr, "_fetch_last_ok_row", lambda uid: None)
     monkeypatch.setattr(scr, "_fetch_start_of_day_balance", lambda uid, day: None)
     monkeypatch.setattr("scripts.helix_billing.get_wallet", lambda: {
@@ -415,3 +415,22 @@ def test_balance_dark_alert_inserts_date_column(monkeypatch):
     sql, params = next((s, p) for s, p in executed if s.lstrip().upper().startswith("INSERT INTO MESSAGE_LOG"))
     cols = sql[sql.index("(") + 1: sql.index(")")].replace(" ", "").split(",")
     assert "date" in cols
+
+
+def test_burn_cap_env_overrides_the_default(monkeypatch):
+    """The code states the owner's cap ($8.50 since 2026-12-01); the env var overrides it."""
+    from scripts import helix_balance_scraper as s
+    monkeypatch.delenv("HELIX_BURN_CAP", raising=False)
+    assert s._cap() == s.HELIX_BURN_CAP_DEFAULT == 8.5
+    monkeypatch.setenv("HELIX_BURN_CAP", "7.5")
+    assert s._cap() == 7.5
+
+
+def test_spend_stands_when_only_the_newest_reading_is_unreadable(monkeypatch):
+    """CI caught this: a failed newest-reading lookup must not void the logged spend."""
+    def boom(user_id):
+        raise RuntimeError("neon down")
+
+    monkeypatch.setattr(scr, "burned_since", lambda user_id, start: 12.5)
+    monkeypatch.setattr(scr, "_fetch_last_ok_row", boom)
+    assert scr.spent_this_period("u", {"balance": 600.0, "period_start": NOW.timestamp()}) == 12.5
