@@ -216,10 +216,75 @@ class TestCheckReminderNeeds:
         # days_until_reset should be 15 (April 15 → April 30)
         assert result["days_until_reset"] == 15
 
+    @pytest.mark.parametrize("finalized,expect_reminder", [(True, False), (False, True), (None, True)])
+    def test_missed_month_end_follows_finalized_flag(self, finalized, expect_reminder):
+        t = _make_tracker()
+        now = datetime(2026, 12, 2, 12, 0, 0)
+        recent = {"month": "2026-11", "value": 0.19, "created_at": now.isoformat(), "timestamp": now.isoformat()}
+        mock_conn, _ = self._make_mock_conn(None if finalized is None else (finalized,))
+        with patch("groq_odometer_tracker.datetime") as mock_dt, \
+             patch("groq_odometer_tracker.psycopg2.connect", return_value=mock_conn), \
+             patch.object(t, "get_last_reading", return_value=recent), \
+             patch.object(t, "resolve_user_id", side_effect=lambda x: x or t.user_id):
+            mock_dt.now.return_value = now
+            mock_dt.fromisoformat = datetime.fromisoformat
+            result = t.check_reminder_needs("test_user")
+        missed = [r for r in result["reminders"] if r["type"] == "missed_month_end"]
+        assert bool(missed) is expect_reminder
+        if missed:
+            assert "2026-11" in missed[0]["message"]
+
     def test_no_neon_url_returns_needs_reading(self):
         t = _make_tracker(neon_url=None)
         result = t.check_reminder_needs("test_user")
         assert result["status"] == "needs_reading"
+
+
+# ---------------------------------------------------------------------------
+# record_odometer_reading(month=...) — historical backfill finalizes (#406)
+# ---------------------------------------------------------------------------
+
+class TestHistoricalBackfillFinalizes:
+    """A backfill for a month that has ended is that month's final reading.
+    Without finalizing, check_reminder_needs still says last month was not
+    recorded (seen for 2026-11 on 2026-12-02)."""
+
+    def _record(self, month, today):
+        from datetime import timezone
+
+        class _FixedDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return today.replace(tzinfo=tz) if tz else today
+
+        t = _make_tracker()
+        mock_conn = MagicMock()
+        mock_conn.__enter__ = MagicMock(return_value=mock_conn)
+        mock_conn.__exit__ = MagicMock(return_value=False)
+        mock_conn.cursor.return_value.__enter__ = MagicMock(return_value=MagicMock())
+        mock_conn.cursor.return_value.__exit__ = MagicMock(return_value=False)
+        with patch("groq_odometer_tracker.datetime", _FixedDatetime), \
+             patch("groq_odometer_tracker.psycopg2.connect", return_value=mock_conn), \
+             patch.object(t, "get_last_reading", return_value=None), \
+             patch.object(t, "resolve_user_id", side_effect=lambda x: x or t.user_id), \
+             patch.object(t, "_finalize_month") as finalize:
+            result = t.record_odometer_reading(0.19, notes="backfill", month=month)
+        return result, finalize
+
+    def test_backfill_of_ended_month_finalizes_it(self):
+        result, finalize = self._record("2026-11", datetime(2026, 12, 2, 1, 0))
+        finalize.assert_called_once_with("2026-11", 0.19, "test_user")
+        assert result["finalized"] is True
+
+    def test_backfill_of_current_month_does_not_finalize(self):
+        result, finalize = self._record("2026-12", datetime(2026, 12, 2, 1, 0))
+        finalize.assert_not_called()
+        assert result["finalized"] is False
+
+    def test_backfill_across_year_end_finalizes(self):
+        result, finalize = self._record("2026-12", datetime(2027, 1, 1, 0, 30))
+        finalize.assert_called_once_with("2026-12", 0.19, "test_user")
+        assert result["finalized"] is True
 
 
 # ---------------------------------------------------------------------------
