@@ -149,7 +149,14 @@ class GroqOdometerTracker:
                     
                     # Update summary
                     self._update_monthly_summary_neon(cur, target_month, value, target_user_id)
-            
+
+            # A backfill for a month that has already ended is that month's
+            # final reading. Without this the month stays unfinalized and
+            # check_reminder_needs reports it as not recorded (#406).
+            finalized = bool(month) and target_month < now.strftime("%Y-%m")
+            if finalized:
+                self._finalize_month(target_month, value, target_user_id)
+
             # Daily usage and reminder
             daily_usage = self._calculate_daily_usage(target_month, value) if not month else 0.0
             return {
@@ -157,6 +164,7 @@ class GroqOdometerTracker:
                 "reset_detected": reset_detected, "daily_usage_estimate": daily_usage,
                 "reminder_status": self.check_reminder_needs(target_user_id) if not month else {"status": "historical"},
                 "timestamp": record_timestamp.isoformat(), "historical_record": bool(month),
+                "finalized": finalized,
                 "source": "neon"
             }
         except Exception as e:
