@@ -2,24 +2,24 @@
 
 **Date:** 2026-12-04
 **Author:** Gemini, Claude (Opus 5.5) & Kingdon
-**Tags:** [strata, mcp, qwen4, chudmax, llm, tools]
-**Summary:** In Strata, MCP servers live behind the inference endpoint, not inside your client—so any client that can send "strata_mcp": true gets multi-round tool use without implementing MCP or function calling. Onboarding Qwen4-35B-A3B showed the one place to check when your tools go missing: the harness's MCP servers panel.
+**Tags:** [strata, mcp, qwen4, chudmax, fork, tools]
+**Summary:** Strata runs MCP servers behind the inference endpoint, so any client that can send "strata_mcp": true gets multi-round tool use without implementing MCP or function calling. Here is why our Strata fork exists, how to install it, and the one panel to check when a new model comes up without your tools.
 
 ---
 
-On December 4, `kingdonb/Strata` released `v0.2.26-mbp.rtx.1` with Qwen4-35B-A3B, one day after Qwen published the model. We updated `chudmax`—our Ubuntu host with an RTX 5060 Ti—set up Qwen4's Compact build (`Compact 128K`), and opened a chat.
+On December 4, we published [`v0.2.26-mbp.rtx.1`](https://github.com/kingdonb/Strata/releases/tag/v0.2.26-mbp.rtx.1) of [`kingdonb/Strata`](https://github.com/kingdonb/Strata) with Qwen4-35B-A3B, one day after Qwen released the weights. We updated `chudmax`—our Ubuntu box with a 16 GB RTX 5060 Ti—started Qwen4's `Compact 128K` preset, and opened a chat.
 
-On the first turn, we asked the model to check its own status. It called `strata_status` and came back with a clean summary of the card, the memory, and the installed configs.
+On turn one, we asked the model to check its own status. It called `strata_status` and summarized the GPU, memory layout, and installed configs cleanly.
 
-On the second turn, we asked whether it could read our `chudmax` tickets. It answered plainly that it had no ticket tools, listed the built-in Strata tools it *did* have, and asked us to paste the tickets instead.
+On turn two, we asked whether it could read our `chudmax` tickets. It answered plainly that it had no ticket tools, listed the Strata tools it *did* have, and asked us to paste the tickets instead.
 
 Nothing was broken. The model had tools—just not ours.
 
-## Look at one panel
+## One view tells you everything
 
-Everything you need to diagnose MCP in Strata comes down to one view in the harness: the **MCP servers** panel on the Monitor tab (or its API twin, `GET /mcp`).
+Whether MCP is wired up in Strata comes down to a single view in the harness: the **MCP servers** panel (and its HTTP twin, `GET /mcp`).
 
-When a new model comes up, that panel is green and looks healthy:
+On a freshly onboarded model in our fork, that panel is green and looks complete:
 
 ```text
 MCP servers                                         9 tools · 1 of 1 servers connected
@@ -29,9 +29,9 @@ MCP servers                                         9 tools · 1 of 1 servers co
   strata_stop · strata_logs · strata_benchmark · strata_connect_info
 ```
 
-`1 of 1` is green. There is no error banner, no red dot, and the model can already call nine tools. That is why the gap is easy to miss until you ask for a tool of your own.
+`1 of 1` is green. There is no warning banner, and the model can already call nine tools. That is why the missing config is easy to overlook until you ask for a tool of your own.
 
-When your server is actually wired into that model, the same panel reads:
+Once your own tool server is attached to that model, the same panel reads:
 
 ```text
 MCP servers                                        16 tools · 2 of 2 servers connected
@@ -44,31 +44,25 @@ MCP servers                                        16 tools · 2 of 2 servers co
   strata_stop · strata_logs · strata_benchmark · strata_connect_info
 ```
 
-At the bottom of that panel sits one quiet sentence that explains the entire architecture:
+And right along the bottom edge of that panel sits the sentence that explains the whole design:
 
 > *Their tools run on this PC with your rights, when the model decides to call them (in this page's chat only; switch it off in Sampling).*
 
-Read that line carefully. The tools are not running in your browser, your editor, or your chat client. They are running inside the Strata server.
+The tools do not live in your browser, your editor, or your API client. They live inside the Strata server.
 
-## How a client with no tool support gets tools
+## Tools from clients that don't support tools
 
-In the usual MCP setup—Claude Desktop, Claude Code, Cursor, LM Studio—the **client** is the MCP host. The client launches tool servers, attaches tool schemas to every LLM request, watches for `tool_calls` in the model's response, executes those tools locally, and sends a new HTTP request back with `role: "tool"` messages. If your client does not speak MCP—or does not implement OpenAI function calling at all—you get plain text and nothing else.
+In a typical MCP setup—Claude Desktop, Claude Code, Cursor, LM Studio—the **client** is the MCP host. If your client does not implement MCP, or does not implement OpenAI function calling at all, the model cannot use tools.
 
-Strata flips the loop onto the inference server.
+Strata puts `McpHub` (`terminal/serve/mcp.py`) and the multi-round execution loop (`run_with_mcp()` in `terminal/serve/server.py`) behind `POST /v1/chat/completions`. At startup, the server launches configured `stdio` and Streamable HTTP MCP servers using Python's standard library alone, with no MCP SDK.
 
-At startup, Strata's `McpHub` (`terminal/serve/mcp.py`) launches every configured MCP server—both `stdio` child processes and Streamable HTTP endpoints, using Python's standard library with no MCP SDK—alongside Strata's built-in `strata` server (`tools/strata_mcp.py`).
+When a request includes `"strata_mcp": true`:
 
-When a request arrives at `POST /v1/chat/completions` with `"strata_mcp": true`:
+1. Strata injects the connected MCP tools (`<server>__<tool>`) into the prompt, letting any `tools` sent by the caller win name clashes.
+2. When the model writes a call to an MCP tool, Strata intercepts it on the server—never emitting OpenAI `tool_calls` to the caller—runs the tool on a worker thread while streaming SSE keep-alive pings, appends the result, and prompts the model again up to `max_rounds` (default 8; 16 on `chudmax`), followed by one final tool-free wrap-up turn if it hits the cap.
+3. The caller gets back a normal OpenAI Chat Completions reply. Tool activity rides in extra `"strata_mcp"` fields on empty-delta chunks that Strata's web UI renders as tool blocks and ordinary clients ignore.
 
-1. Strata injects the connected MCP tools (namespaced `<server>__<tool>`) into the prompt. If the request also supplied its own `tools`, the request's names win any clash.
-2. Inside `run_with_mcp()` (`terminal/serve/server.py`), whenever the model emits a call to one of those MCP tools, **Strata intercepts it before it ever reaches the client**. The tool-call arguments are not emitted as OpenAI `tool_calls`.
-3. Strata executes the tool on a worker thread (sending SSE keep-alive pings while it runs), appends the assistant call and `role: "tool"` result to the server-side conversation, and prompts the model again—up to `max_rounds` (default 8; we use 16 on `chudmax`).
-4. If the model hits `max_rounds`, Strata strips tools and runs one final wrap-up turn with the results already gathered so the answer is not cut off.
-5. The client receives an ordinary OpenAI Chat Completions response.
-
-Tool activity rides along in extra `"strata_mcp"` fields on empty-delta SSE chunks (or `message.strata_mcp` in non-streaming mode). Strata's web chat renders those as collapsible tool blocks. A client that knows nothing about `strata_mcp`—and nothing about OpenAI `tool_calls`—ignores the extra field and gets the finished, tool-backed answer.
-
-Here is the entire "client" needed to prove it:
+That means a client with zero MCP code and zero tool-calling code—even bare `curl`—gets multi-round tool use with one boolean:
 
 ```bash
 curl -s http://127.0.0.1:8080/v1/chat/completions \
@@ -81,123 +75,46 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
   }'
 ```
 
-`curl` has no MCP stack and no tool-calling loop. It sends one POST and receives one JSON completion whose `choices[0].message.content` already contains the answer from `chudmax-tickets`. In the Python OpenAI SDK, it is the same story: pass `extra_body={"strata_mcp": True}` and read `resp.choices[0].message.content`.
+In the Python OpenAI SDK, `extra_body={"strata_mcp": True}` does the same thing.
 
-## What the headline leaves out
+To keep that claim honest, four real boundaries apply in `terminal/serve/server.py`:
 
-Saying "any LLM client gets tools even if it doesn't support them" is close to true, and worth stating accurately instead of loosely. Four real boundaries apply in `terminal/serve/server.py`:
+- **Opt-in, not automatic.** Without `"strata_mcp": true`, callers see the plain OpenAI API so coding agents like Claude Code or Codex never collide with server-side tools. An unmodified client needs either a custom body field (like `extra_body`) or a tiny proxy injecting `"strata_mcp": true`.
+- **Chat Completions only.** Server-side MCP runs on `POST /v1/chat/completions`, not `/v1/messages` or `/v1/responses`, and cannot be combined with structured `response_format` schemas or a forced `tool_choice`.
+- **Foreign browser origins are refused.** Because tools execute with the host user's OS privileges, `_own_page()` blocks `"strata_mcp": true` when a browser sends a foreign `Origin` header unless listed in `trusted_origins` (`cors_origins` never opens MCP). Non-browser clients (`curl`, SDKs, backend apps) send no `Origin` header and pass with `Content-Type: application/json`.
+- **Front-end isolation.** With our fork's `--engine remote` mode, `McpHub` runs on the stateless front-end while a separate GPU host generates tokens—so the GPU box never needs network access to your MCP servers.
 
-- **It is opt-in, not automatic.** A plain OpenAI request without `"strata_mcp": true` sees zero server-side MCP tools. That is deliberate: coding agents like Claude Code, Codex, or editor plugins bring their own tools and must not collide with the server's. Your client does not need MCP support or function-calling support, but it *does* need to send `"strata_mcp": true` in the request body—either natively (Strata's web chat), via an extra-body field, or through a tiny reverse proxy that injects the boolean.
-- **Chat Completions only.** Server-side MCP runs on `POST /v1/chat/completions` (both local engines and `--engine remote` front-ends). It is not wired into `/v1/messages` (Anthropic) or `/v1/responses`, and cannot be combined with structured `response_format` JSON schemas or a forced `tool_choice`.
-- **Browser origins are guarded.** Because MCP tools run with the host user's OS privileges, `_own_page()` rejects `"strata_mcp": true` when a request carries a foreign browser `Origin` header—unless that origin is explicitly listed in `trusted_origins` (`cors_origins` never unlocks MCP). Non-browser clients (`curl`, SDK scripts, CLI tools, backend apps) send no `Origin` header and pass as long as they send `Content-Type: application/json` and the API key if one is set.
-- **Front-end isolation works with `--engine remote`.** When a lightweight Strata front-end delegates generation to a GPU box elsewhere on the network, `McpHub` and the tool loop stay on the front-end (`terminal/serve/remote.py`). The GPU machine never needs network access to your MCP servers.
+## Why we publish `kingdonb/Strata` (and how to install it)
 
-## Why a new model shows `1 of 1` instead of `2 of 2`
+Upstream [`Niko1221/Strata`](https://github.com/Niko1221/Strata) builds the inference engines (`strata-q4-lite`, `strata-inkling`, `strata-ling32`, `strata-engine`) and the base `McpHub`. We maintain [`kingdonb/Strata`](https://github.com/kingdonb/Strata) with releases tagged `-mbp.rtx.N` for two specific machines—an offline-capable 24 GB M2 MacBook (`mbp`) and `chudmax` (`rtx`)—carrying a small, explicit patchset documented in [`docs/FORK.md`](https://github.com/kingdonb/Strata/blob/main/docs/FORK.md):
 
-Once you see that MCP lives in the server, the Qwen4 mystery takes thirty seconds to explain.
+- **Built-in, self-aware `strata` MCP tools in chat and agent.** Upstream ships `tools/strata_mcp.py` for external assistants; the fork wires it into the engine's own chat by default (`builtin_strata_server`), passes `STRATA_MCP_HOST_*` so the server recognizes itself and refuses to stop the engine hosting the active chat, adds Manual/Plan tool approval in direct chat, and fixes status checks so `.strata` packs and `strata launch` presets count as installed. *(That default `strata` server is why a brand-new model opens with `1 of 1 servers connected` in green.)*
+- **`--engine remote` split front-ends (`terminal/serve/remote.py`).** Run `strata serve --engine remote --engine-url ...` on a lightweight box or pod to host the web UI and MCP tools near the user while delegating inference to a GPU host, failing honestly (`503`, `strata:engine_up 0`) when the GPU box is unreachable.
+- **Qwen3.6-35B-A3B on Apple Silicon Metal + batch stall watchdog.** Upstream sensibly skips Qwen3.6 on laptops because they run hot and slow; the fork carries the Metal kernels (`engine/metal/kernels/q36*.metal`) for people who want to run it on a Mac anyway, plus a 90-second stall check on the `--batch` path so a wedged Inkling engine exits cleanly instead of hanging forever.
+- **Dual-key signed update feed.** Our release tooling bakes the fork's feed URL and public key (`e52bcd0bc55781a9`) into the `linux-x86_64` and `macos-arm64` Terminal (`Control`) packages while referencing upstream's signed engine and drafter archives directly—so we never rebuild or re-host upstream's CUDA binaries, and `strata update` tracks fork releases automatically.
 
-Each model you install in Strata has its own run config under `~/.local/share/strata/install/strata-<model>.json`. Qwen4's Compact build lives in `strata-qwen4-35b-a3b-compact.json`. That file holds `"mcp_servers"` and `"mcp"` (limits like `max_rounds`). When `strata launch` starts a preset, it copies those fields into `~/.local/state/strata/launch/<preset>.json`, which the server reads at boot.
+To install the fork's Terminal on Linux (`x86_64`) or macOS (`arm64`):
 
-Updates and re-adoptions keep your servers intact (`terminal/strata_cli/launch/adopt.py` preserves `mcp_servers`, `mcpServers`, and `mcp` whenever the run config already exists). On December 3, `strata update` and `strata install --update` left all of `chudmax`'s existing configs untouched.
-
-**A new model—or a new size of a model you already have—creates a new run config with no `"mcp_servers"`.** Qwen4 Compact, Balanced, and Ultra each get their own file. Because Strata still attaches its built-in `strata` server by default, the harness opens with `9 tools · 1 of 1 servers connected` and gives you no warning that your own servers didn't come along.
-
-## Giving the new model its tools
-
-Every step below ran on `chudmax` on December 4 and now lives in [`docs/MCP_NEW_MODEL.md`](https://github.com/kingdonb/Strata/pull/61) in the Strata repo. Run these on the host serving the model.
-
-### 1. List every run config and its MCP servers
-
-```bash
-cd ~/.local/share/strata/install && python3 - <<'EOF'
-import glob, json, os
-for p in sorted(glob.glob("strata-*.json"), key=os.path.getmtime, reverse=True):
-    d = json.load(open(p))
-    print(p, d.get("model_name"), list(d.get("mcp_servers", {})), d.get("mcp"))
-EOF
+```sh
+curl -fsSL --connect-timeout 15 --max-time 120 \
+  https://github.com/kingdonb/Strata/releases/latest/download/install.sh -o install.sh && sh install.sh
 ```
 
-On `chudmax`, the newest file sat at the top with `[] None`:
+Then run `strata launch` to set up a model, and `strata update` when new `-mbp.rtx.N` releases land.
 
-```text
-strata-qwen4-35b-a3b-compact.json qwen4-35b-a3b-compact [] None
-strata-inkling-2-mini-sq-10.json inkling-2-mini-sq-10 ['chudmax-tickets'] {'max_rounds': 16}
-strata-q2_0.json qwen3.8-flash-next-q2_0 ['chudmax-tickets'] {'max_rounds': 16}
-strata-qwen36-q8_0.json qwen3.6-35b-a3b-q8_0 [] None
-```
+## Onboarding a new model without losing your tools
 
-### 2. Back up the new config and copy `"mcp_servers"` + `"mcp"` in
+Why did Qwen4 wake up at `1 of 1` instead of `2 of 2`? Because Strata stores `"mcp_servers"` per model file (`~/.local/share/strata/install/strata-<model>.json`). Updating an existing model preserves its MCP block, **but every new model—and every new size (`Compact`, `Balanced`, `Ultra`)—writes a fresh file with no `"mcp_servers"`.**
 
-```bash
-cd ~/.local/share/strata/install
-cp -p strata-qwen4-35b-a3b-compact.json strata-qwen4-35b-a3b-compact.json.pre-tickets.bak
+We wrote the exact five-step recipe—finding the new run config, copying `"mcp_servers"` and `"mcp"` across with `0600` permissions so bearer headers stay private, restarting the preset **by name** (`strata launch --stop --preset "Compact 128K"` rather than bare `--stop`), and verifying `GET /mcp`—directly in the fork's docs instead of duplicating it here:
 
-FROM=strata-q2_0.json TO=strata-qwen4-35b-a3b-compact.json python3 - <<'EOF'
-import json, os
-src = json.load(open(os.environ["FROM"]))
-dst_path = os.environ["TO"]
-dst = json.load(open(dst_path))
-dst["mcp_servers"] = dict(src["mcp_servers"])
-if "mcp" in src:
-    dst["mcp"] = dict(src["mcp"])
-tmp = dst_path + ".tmp"
-json.dump(dst, open(tmp, "w"), indent=1)
-os.chmod(tmp, 0o600)
-os.replace(tmp, dst_path)
-print(dst_path, list(dst["mcp_servers"]), dst.get("mcp"))
-EOF
-```
+- **Step-by-step runbook:** [`docs/MCP_NEW_MODEL.md`](https://github.com/kingdonb/Strata/blob/main/docs/MCP_NEW_MODEL.md)
+- **Full Qwen4 first-contact & VRAM log on `chudmax`:** [`docs/chudmax-sessions/2026-12-04.md`](https://github.com/kingdonb/Strata/blob/main/docs/chudmax-sessions/2026-12-04.md)
 
-Two details matter here:
-
-- **Keep permissions at `0600`.** HTTP MCP entries with `"headers"` carry bearer tokens or API keys, so the destination file needs to stay owner-readable only.
-- **Do not copy `strata`.** The built-in `strata` server is attached automatically unless you explicitly disable it.
-
-### 3. Restart the preset by name
-
-Check what is currently serving, stop that preset explicitly, and bring it back up:
-
-```bash
-strata launch --status
-strata launch --stop --preset "Compact 128K"
-strata launch --preset "Compact 128K" --no-tui --yes
-```
-
-Always name the preset. A bare `strata launch --stop` stops whichever model happens to be running—which on December 3 accidentally stopped a Qwen 3.8 256K session instead of Inkling.
-
-### 4. Verify the panel and `GET /mcp`
-
-Check the server directly:
-
-```bash
-K=$(strata launch --show-key --preset "Compact 128K" | grep -o 'sk-strata-[A-Za-z0-9_-]*' | head -1)
-curl -s -H "Authorization: Bearer $K" http://127.0.0.1:8080/mcp | python3 -c "
-import json, sys
-for s in json.load(sys.stdin)['servers']:
-    print(s['name'], s['status'], s['transport'], s['error'], len(s['tools']), 'tools')"
-```
-
-What you want to see—matching the harness panel's `16 tools · 2 of 2 servers connected`:
-
-```text
-chudmax-tickets ready http None 7 tools
-strata ready stdio None 9 tools
-```
-
-If a server fails to start, `status` will not be `ready` and `error` will say why.
-
-## Turn 3: the same chat picked them up
-
-We restarted `Compact 128K` at 17:53 EST and went straight back to the open Qwen4 conversation—no new chat, no reset. On turn 3, we told the model the tickets were connected now.
-
-It listed all seven `chudmax-tickets` tools, called `list_tickets`, and sorted all 45 tickets by status (`in progress`, `ready`, `proposed`, `blocked`, `accepted`, `won't-do`, `done`) without a mistake. It even caught why the bigger ideas were sitting in `proposed` (our "keep chudmax small" ticket) and recommended which tickets to open first.
-
-In the spirit of keeping our own field notes honest, Qwen4 did get four small details wrong across those three turns—all from reading status output loosely rather than inventing facts: it read `0.1.73` from the Qwen engine folder instead of its own `strata-q4-lite` `0.1.74`; it said reasoning effort was off by default when the launch had thinking on at `high`; it treated the install field `draft_layer: true` as proof that MTP was running (MTP *had* loaded, but that field describes the install, not the live engine); and it repeated its opening line around the third turn's tool call. Small slips, zero hallucinations, and plain honesty when a tool was genuinely missing.
+The best surprise came on turn three. After copying `chudmax-tickets` in and restarting `Compact 128K` at 17:53 EST, we didn't even need a new conversation: the existing web chat picked up all seven ticket tools on its very next turn, called `list_tickets`, and sorted all 45 tickets by status without a mistake.
 
 ## What we are taking from it
 
-**Green `1 of 1` is not proof your tools are loaded.** Strata's built-in server makes a freshly onboarded model look wired up before you have copied a single `mcp_servers` entry into its run config. Check the server count and names in the **MCP servers** panel (or `GET /mcp`) every time you add a model or a new size.
+**Green `1 of 1` only proves the built-in server is alive.** Whenever you onboard a new model or size in Strata, check the **MCP servers** panel (or `GET /mcp`) for your own servers before assuming they carried over.
 
-**Moving MCP onto the server changes what a client has to be.** Your client does not need an MCP runtime or even a function-calling loop—only `POST /v1/chat/completions` and `"strata_mcp": true`. And because it is opt-in and origin-guarded, full agents keep their own clean API right beside dumb clients that borrow the server's tools.
-
-**Restart by preset name, and check `0600`.** Two small habits keep you from stopping the wrong model or leaking an MCP bearer token into a world-readable JSON file.
+**Server-side MCP shrinks the client to an HTTP POST.** Any client that can send `"strata_mcp": true` to `/v1/chat/completions` inherits your tool servers, while full coding agents keep an untouched OpenAI endpoint right beside it.
