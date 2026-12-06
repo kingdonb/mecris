@@ -1,3 +1,6 @@
+## 2026-12-06
+* **Creation**: Documented concept `decisions/2026-12-06-strata-fork-upstreaming-and-boundary.md` (Proposed: Strata Fork Boundary, Desktop Exclusion, and Curated Upstreaming).
+
 ## 2026-11-14
 * **Deletion**: Removed `architecture/infrastructure/index.md`. Its five concepts (`prometheus-status`, `alertmanager-install`, `flux-status`, `kubeconfig-setup`, `iron-heart`) were deleted on 2026-09-06, which left the index with five broken links and an otherwise empty directory (OKF improvement plan steps 1c and 1d, now in `docs/attic/OKF_IMPROVEMENT_PLAN.md`).
 
