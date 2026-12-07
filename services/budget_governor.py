@@ -20,7 +20,7 @@ Plan: yebyen/mecris#26
 """
 from enum import Enum
 from typing import Any, Callable, Dict, List, Optional
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 import json
 import os
 import logging
@@ -410,12 +410,16 @@ class NeonBudgetGovernor:
     """
     
     def __init__(self, neon_url: Optional[str] = None, user_id: Optional[str] = None,
-                 claude_plan_status: Optional[Callable[[], Optional[Dict[str, Any]]]] = None):
+                 claude_plan_status: Optional[Callable[[], Optional[Dict[str, Any]]]] = None,
+                 helix_pace_status: Optional[Callable[[], Optional[Dict[str, Any]]]] = None):
         self.neon_url = neon_url or os.getenv("NEON_DB_URL")
         self.user_id = user_id or os.getenv("DEFAULT_USER_ID", "yebyen")
         # #396: returns the Claude plan summary (claude_plan_usage.summarize). When
         # given, the plan is a bucket: free while available, never charged.
         self._claude_plan_status = claude_plan_status
+        # Returns the Helix grant status (usage_tracker.evaluate_helix_grant). When
+        # given, Helix leads an available plan while it is behind floor pace.
+        self._helix_pace_status = helix_pace_status
         
         # Bucket configuration (same as BudgetGovernor)
         self.buckets: Dict[str, Dict[str, Any]] = {
@@ -571,6 +575,34 @@ class NeonBudgetGovernor:
             logger.warning("Claude plan status unavailable: %s", type(exc).__name__)
             return {"state": "unknown", "reason": "status unavailable"}
 
+    def _helix_pace_guard(self) -> Optional[Dict[str, Any]]:
+        """Whether Helix spend is behind an even pace to the monthly floor.
+
+        The owner's floor is the grant: at least $100 of Helix spent each period
+        (2026-11-17; see the helix spend target). Behind means what is left of the
+        floor, spread over the days left, needs more per day than an even pace over
+        the whole period. While behind, Helix leads even an available Claude plan
+        (decided 2026-12-07 on #399). None when the pace is not known: then the
+        guard does not apply, and the plan keeps its place.
+        """
+        if self._helix_pace_status is None:
+            return None
+        try:
+            status = self._helix_pace_status() or {}
+            floor, left = status.get("monthly_floor"), status.get("floor_remaining")
+            days_left = status.get("days_remaining")
+            start, end = status.get("period_start"), status.get("period_end")
+            if None in (floor, left, days_left, start, end) or float(floor) <= 0:
+                return None
+            period_days = max(1, (date.fromisoformat(str(end)[:10]) - date.fromisoformat(str(start)[:10])).days)
+            needed = float(left) / max(1, int(days_left))
+            even = float(floor) / period_days
+        except Exception as exc:
+            logger.warning("Helix pace unavailable: %s", type(exc).__name__)
+            return None
+        return {"behind": float(left) > 0 and needed > even,
+                "needed_per_day": round(needed, 2), "even_per_day": round(even, 2)}
+
     def _claude_plan_state(self) -> Optional[str]:
         plan = self._claude_plan()
         return None if plan is None else plan.get("state", "unknown")
@@ -621,7 +653,8 @@ class NeonBudgetGovernor:
         Returns the name of the best available bucket.
         Priority:
           0. The Claude plan while it is available (#396): paid for already,
-             and its weekly window is use-it-or-lose-it.
+             and its weekly window is use-it-or-lose-it. Unless Helix is behind
+             its floor pace: then Helix leads (see _helix_pace_guard).
           1. SPEND buckets that are not exhausted (Helix Inversion — use them up).
           1b. The Claude plan while it is constrained.
           2. GUARD buckets that are not exhausted (fallback).
@@ -630,6 +663,10 @@ class NeonBudgetGovernor:
         """
         plan_state = self._claude_plan_state()
         if plan_state == "available":
+            guard = self._helix_pace_guard()
+            if (guard and guard["behind"]
+                    and self._total_spent("helix", self._load_spend_log()) < self.buckets["helix"]["limit"]):
+                return "helix"
             return CLAUDE_PLAN_BUCKET
         spend_log = self._load_spend_log()
         spend_available = [
@@ -716,13 +753,17 @@ class NeonBudgetGovernor:
                 "description": "Claude subscription plan (free while available; never usage credits)",
             }
 
-        return {
+        status = {
             "buckets": bucket_report,
             "recommendation": self.recommend_bucket(),
             "envelope_status": "HALTED" if all_denied else "OK",
             "window_minutes": _ENVELOPE_WINDOW_MINUTES,
             "envelope_spend_pct": int(_ENVELOPE_SPEND_RATIO * 100),
         }
+        guard = self._helix_pace_guard()
+        if guard is not None:
+            status["helix_pace_guard"] = guard
+        return status
 
     # Narrator context summary
     

@@ -2302,7 +2302,18 @@ def _local_claude_plan_status() -> Optional[Dict[str, Any]]:
     return _get_claude_plan_status_sync(target_user_id)
 
 
-_neon_budget_governor = _NeonBudgetGovernor(claude_plan_status=_local_claude_plan_status)
+def _local_helix_pace_status() -> Optional[Dict[str, Any]]:
+    """The local user's Helix grant status, for the governor's floor-pace guard
+    (decided 2026-12-07 on #399). None unless the budget is the Helix grant."""
+    target_user_id = resolve_target_user(None)
+    if not target_user_id:
+        return None
+    status = usage_tracker.get_budget_status(target_user_id)
+    return status if status.get("source_type") == "helix_grant" else None
+
+
+_neon_budget_governor = _NeonBudgetGovernor(claude_plan_status=_local_claude_plan_status,
+                                            helix_pace_status=_local_helix_pace_status)
 
 @mcp.tool(description="Get per-bucket LLM spend envelope status and routing recommendation (Budget Governor).")
 def get_budget_governor_status(user_id: str = None) -> Dict[str, Any]:

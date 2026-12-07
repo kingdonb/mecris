@@ -101,3 +101,84 @@ def test_the_server_governor_reads_the_local_plan_status():
              patch.object(gov, "_load_spend_log", return_value=[]):
             assert gov.check_envelope("claude_plan", 0.01) == "deny"
     sys.modules.pop("mcp_server", None)
+
+
+# Pace guard (#396 review, 2026-12-07): the owner's Helix floor comes first.
+# While Helix spend is behind an even pace to the monthly floor, Helix leads
+# even when the plan is available; once it is on pace, the plan leads again.
+
+def _pace(floor_remaining, days_remaining, floor=100.0,
+          start="2026-11-17", end="2026-12-17"):
+    return {"source_type": "helix_grant", "monthly_floor": floor, "floor_remaining": floor_remaining,
+            "days_remaining": days_remaining, "period_start": start, "period_end": end}
+
+
+def _paced_gov(state, pace=None, raises=False):
+    gov = _gov(state)
+    def helix_pace():
+        if raises:
+            raise RuntimeError("wallet down")
+        return pace
+    gov._helix_pace_status = helix_pace
+    return gov
+
+
+def test_helix_leads_while_behind_floor_pace():
+    # 2026-12-07: $51.96 of the $100 floor left with 10 days to go is $5.20/day,
+    # above the even $3.33/day over a 30-day period.
+    gov = _paced_gov("available", _pace(51.96, 10))
+    assert gov.recommend_bucket() == "helix"
+    assert gov.get_status()["helix_pace_guard"]["behind"] is True
+
+
+def test_plan_leads_again_once_helix_is_on_floor_pace():
+    assert _paced_gov("available", _pace(20.0, 10)).recommend_bucket() == "claude_plan"
+
+
+def test_plan_leads_once_the_floor_is_met():
+    assert _paced_gov("available", _pace(0.0, 10)).recommend_bucket() == "claude_plan"
+
+
+@pytest.mark.parametrize("pace", [None, {}, _pace(None, 10), _pace(51.96, None),
+                                  _pace(51.96, 10, start=None)])
+def test_an_unknown_helix_pace_leaves_the_plan_first(pace):
+    assert _paced_gov("available", pace).recommend_bucket() == "claude_plan"
+
+
+def test_a_failing_helix_pace_reader_leaves_the_plan_first():
+    assert _paced_gov("available", raises=True).recommend_bucket() == "claude_plan"
+
+
+def test_the_last_day_still_counts_as_one_day():
+    assert _paced_gov("available", _pace(5.0, 0)).recommend_bucket() == "helix"
+
+
+def test_the_pace_guard_does_not_reorder_a_constrained_plan():
+    assert _paced_gov("constrained", _pace(51.96, 10)).recommend_bucket() == "helix"
+
+
+def test_the_server_governor_reads_the_local_helix_pace():
+    import sys
+    sys.modules.pop("mcp_server", None)
+    with patch.dict("os.environ", {"NEON_DB_URL": "postgres://fake", "DEFAULT_USER_ID": "test-user"}), \
+         patch("psycopg2.connect"):
+        import mcp_server
+        gov = mcp_server._neon_budget_governor
+        plan = {"state": "available", "summary_line": "Claude: available"}
+        with patch.object(mcp_server, "resolve_target_user", return_value="test-user"), \
+             patch.object(mcp_server, "_get_claude_plan_status_sync", return_value=plan), \
+             patch.object(mcp_server.usage_tracker, "get_budget_status",
+                          return_value=_pace(51.96, 10)) as budget, \
+             patch.object(gov, "_load_spend_log", return_value=[]), \
+             patch.object(gov, "get_helix_balance", return_value=None):
+            assert gov.recommend_bucket() == "helix"
+            budget.assert_called_with("test-user")
+        with patch.object(mcp_server, "resolve_target_user", return_value="test-user"), \
+             patch.object(mcp_server, "_get_claude_plan_status_sync", return_value=plan), \
+             patch.object(mcp_server.usage_tracker, "get_budget_status",
+                          return_value={"source_type": "api_credit", "monthly_floor": 100,
+                                        "floor_remaining": 90, "days_remaining": 1,
+                                        "period_start": "2026-11-17", "period_end": "2026-12-17"}), \
+             patch.object(gov, "_load_spend_log", return_value=[]):
+            assert gov.recommend_bucket() == "claude_plan"
+    sys.modules.pop("mcp_server", None)
