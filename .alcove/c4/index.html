@@ -1,0 +1,344 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Mecris in C4</title>
+<style>
+:root{
+  --bg:#f7f7f5;--panel:#ffffff;--ink:#1d1d1b;--muted:#6b6b66;--line:#8a8a84;--grid:#e6e6e1;
+  --person:#0b4f8a;--system:#1868b7;--container:#3b8ad8;--component:#7fb3e8;--ext:#8b8b86;--db:#2f7d5b;--legacy:#b98a2e;
+  --bound:#9aa7b4;--hi:#e0662c;
+}
+@media (prefers-color-scheme:dark){:root{
+  --bg:#151619;--panel:#1e2024;--ink:#e9e9e6;--muted:#9b9b96;--line:#8d8f94;--grid:#2a2c31;
+  --person:#2c6fb0;--system:#2f7fd0;--container:#4a95dd;--component:#6aa3dc;--ext:#5d5f64;--db:#2f8a63;--legacy:#a07a2a;
+  --bound:#5b6773;--hi:#ff8a50;
+}}
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;background:var(--bg);color:var(--ink)}
+header{padding:18px 24px 8px;display:flex;flex-wrap:wrap;align-items:baseline;gap:8px 18px}
+h1{font-size:20px;margin:0}
+.sub{color:var(--muted)}
+nav{display:flex;gap:6px;flex-wrap:wrap;padding:0 24px 10px}
+nav button{font:inherit;border:1px solid var(--grid);background:var(--panel);color:var(--ink);padding:6px 12px;border-radius:999px;cursor:pointer}
+nav button.on{background:var(--system);border-color:var(--system);color:#fff}
+.crumbs{padding:0 24px 6px;color:var(--muted);font-size:13px}
+.crumbs a{color:var(--system);cursor:pointer;text-decoration:none}
+main{display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:16px;padding:0 24px 24px}
+@media (max-width:1000px){main{grid-template-columns:1fr}}
+.stage{background:var(--panel);border:1px solid var(--grid);border-radius:10px;overflow:hidden}
+svg{display:block;width:100%;height:auto}
+aside{background:var(--panel);border:1px solid var(--grid);border-radius:10px;padding:16px;align-self:start;position:sticky;top:12px}
+aside h2{font-size:16px;margin:0 0 2px}
+aside .tag{display:inline-block;font-size:12px;color:var(--muted);margin-bottom:10px}
+aside p{margin:0 0 10px}
+aside code{font-size:12px;background:var(--grid);padding:1px 4px;border-radius:4px;word-break:break-all}
+aside ul{margin:0 0 10px;padding-left:18px}
+aside .drill{display:inline-block;margin-top:4px;background:var(--system);color:#fff;border:0;border-radius:6px;padding:6px 10px;font:inherit;cursor:pointer}
+.legend{display:flex;flex-wrap:wrap;gap:10px;padding:10px 14px;border-top:1px solid var(--grid);font-size:12px;color:var(--muted)}
+.legend span{display:inline-flex;align-items:center;gap:5px}
+.legend i{width:12px;height:12px;border-radius:3px;display:inline-block}
+.node{cursor:pointer}
+.node rect,.node path{transition:stroke-width .1s}
+.node:hover rect.box,.node.sel rect.box,.node:hover path.box,.node.sel path.box{stroke:var(--hi);stroke-width:3}
+.node text{pointer-events:none}
+.edge path{fill:none;stroke:var(--line);stroke-width:1.4}
+.edge.dim{opacity:.18}
+.node.dim{opacity:.35}
+.edge.hot path{stroke:var(--hi);stroke-width:2.2}
+.elabel{font-size:11px;fill:var(--muted)}
+.edge.hot .elabel{fill:var(--hi)}
+.lblbg{fill:var(--panel)}
+.bound{fill:none;stroke:var(--bound);stroke-dasharray:6 5;stroke-width:1.5}
+.boundlbl{fill:var(--bound);font-size:12px;font-weight:600}
+footer{padding:0 24px 24px;color:var(--muted);font-size:12px}
+</style>
+</head>
+<body>
+<header>
+  <h1>Mecris in C4</h1>
+  <span class="sub">Personal LLM accountability system — architecture of the <code>mecris</code> repo, drawn as C4 levels. Click a box for details; boxes marked ⤵ open a deeper level.</span>
+</header>
+<nav id="tabs"></nav>
+<div class="crumbs" id="crumbs"></div>
+<main>
+  <div class="stage">
+    <svg id="svg" role="img" aria-label="C4 diagram"></svg>
+    <div class="legend" id="legend"></div>
+  </div>
+  <aside id="info"></aside>
+</main>
+<footer>Read from the repo on 2026-12-06 (branch <code>blog/strata-server-side-mcp</code>). Sources: <code>mcp_server.py</code> imports, <code>services/</code>, <code>mecris-go-spin/sync-service/spin.toml</code> and <code>src/</code>, <code>mecris-go-project/app</code>, <code>web/src</code>, <code>contracts/README.md</code>, <code>ARCHITECTURE.md</code>. Edges show who calls whom; arrows point from caller to callee.</footer>
+
+<script>
+const KIND = {
+  person:{c:'--person',t:'Person'}, system:{c:'--system',t:'Software system'},
+  container:{c:'--container',t:'Container'}, component:{c:'--component',t:'Component'},
+  ext:{c:'--ext',t:'External system'}, db:{c:'--db',t:'Database'}, legacy:{c:'--legacy',t:'Legacy / unwired'}
+};
+
+const LEVELS = {
+context:{
+  title:'1 · System context', vb:[1200,760],
+  intro:{name:'System context',tag:'Level 1',html:`<p>Mecris sits between one operator, the AI agents that work for them, and the services that hold their goals, messages and spend.</p><p>The core loop: agents ask Mecris for <em>narrator context</em> (goals, budget, walks, language reviews), and Mecris nags the operator through WhatsApp/SMS and the phone when goals slip on Beeminder.</p>`},
+  nodes:[
+    {id:'op',k:'person',x:40,y:30,w:220,h:100,n:'Operator',d:'Owns the goals; walks the dogs'},
+    {id:'agents',k:'ext',x:330,y:30,w:250,h:100,n:'Agent harnesses',d:'Claude Code, Gemini, Pi, Ollama',info:`<p>Coding/chat agents that load Mecris as an MCP server via <code>.mcp.json</code>. <code>CLAUDE.md</code> tells Claude to call <code>get_narrator_context</code> first.</p>`},
+    {id:'gh',k:'ext',x:650,y:30,w:230,h:100,n:'GitHub',d:'Actions, issues, mecris-bot',info:`<p>CI (<code>ci.yml</code>, <code>pr-test.yml</code>), releases, blog publishing, and <code>mecris-bot.yml</code> which runs agent sessions against issues.</p>`},
+    {id:'llm',k:'ext',x:950,y:30,w:220,h:100,n:'LLM providers',d:'Anthropic, Groq, OpenRouter, Helix',info:`<p>Mecris tracks spend and plan usage across these: <code>claude_plan_usage.py</code>, <code>groq_odometer_tracker.py</code>, <code>openrouter_tracker.py</code>, Helix balance via Spin.</p>`},
+    {id:'hc',k:'ext',x:40,y:310,w:220,h:100,n:'Health Connect',d:'Android step/walk data',info:`<p>Read on-device by the Android app; raw GPS never leaves the phone, only point counts are synced.</p>`},
+    {id:'mecris',k:'system',x:420,y:290,w:360,h:140,n:'Mecris',d:'Goal tracking, budget governor, nag ladder, narrator context',drill:'container',info:`<p>The whole repo: a Python MCP server, a Rust/WASM sync service on Spin, an Android app, a web dashboard and a CLI, all sharing one Neon Postgres database.</p>`},
+    {id:'neon',k:'db',x:950,y:310,w:220,h:100,n:'Neon Postgres',d:'Single source of truth',info:`<p>Hosted Postgres. Every arm reads and writes it; schema in <code>mecris-go-spin/schema.sql</code> and <code>migrations/</code>. PII is AES-256-GCM encrypted at rest.</p>`},
+    {id:'pid',k:'ext',x:20,y:580,w:170,h:100,n:'PocketID',d:'OIDC (on Synology)'},
+    {id:'bee',k:'ext',x:215,y:580,w:170,h:100,n:'Beeminder',d:'Goals & datapoints'},
+    {id:'tw',k:'ext',x:410,y:580,w:170,h:100,n:'Twilio',d:'WhatsApp + SMS'},
+    {id:'cz',k:'ext',x:605,y:580,w:170,h:100,n:'Clozemaster',d:'Language review stats'},
+    {id:'ow',k:'ext',x:800,y:580,w:170,h:100,n:'OpenWeather',d:'Walk-weather heuristics'},
+    {id:'obs',k:'ext',x:995,y:580,w:175,h:100,n:'Obsidian vault',d:'Notes, local MCP'},
+  ],
+  edges:[
+    ['op','agents','chats with'],['op','mecris','uses app, web, CLI; gets nags'],['agents','mecris','MCP tools'],
+    ['gh','mecris','CI, bot sessions'],['mecris','llm','reads usage & balance'],['mecris','hc','reads walks'],
+    ['mecris','neon','reads/writes'],['mecris','pid','OIDC login'],['mecris','bee','goals, datapoints'],
+    ['mecris','tw','sends nags'],['mecris','cz','scrapes reviews'],['mecris','ow','weather'],['mecris','obs','reads notes'],
+  ]
+},
+
+container:{
+  title:'2 · Containers', vb:[1200,960], parent:'context',
+  intro:{name:'Mecris containers',tag:'Level 2',html:`<p>Two hubs share the database: the <b>local den</b> (Python MCP server + scheduler) and <b>iron town</b> (Spin sync-service on Fermyon/Akamai). Clients — phone, web, CLI, agents — talk to one or the other.</p><p>Since June 2026 the cloud backends were eased back after unexplained outages; <code>make deploy-all</code> still works.</p><p><code>contracts/</code> holds shared truth tables that every arm's tests read in place, to keep behaviour in parity.</p>`},
+  bounds:[{x:15,y:165,w:1170,h:600,l:'Mecris [software system]'}],
+  nodes:[
+    {id:'op',k:'person',x:40,y:20,w:200,h:100,n:'Operator',d:''},
+    {id:'agents',k:'ext',x:290,y:20,w:220,h:100,n:'Agent harnesses',d:'Claude Code, Gemini'},
+    {id:'gh',k:'ext',x:560,y:20,w:200,h:100,n:'GitHub Actions',d:'CI, mecris-bot'},
+    {id:'akcron',k:'ext',x:810,y:20,w:170,h:100,n:'Akamai cron',d:'hits reminder routes'},
+    {id:'hc',k:'ext',x:1010,y:20,w:170,h:100,n:'Health Connect',d:''},
+
+    {id:'cli',k:'container',x:35,y:195,w:200,h:110,n:'CLI + Ghost',d:'Python, Rich',t:'cli/, bin/mecris, ghost/',info:`<p><code>bin/mecris</code> handles PocketID PKCE login; <code>cli/pulse.py</code> renders a terminal dashboard. <code>ghost/</code> holds the presence lock and the archivist that wakes when no session is active.</p><p>Imports <code>mcp_server</code> functions directly and also reads Neon via <code>NeonSyncChecker</code>.</p>`},
+    {id:'pi',k:'container',x:260,y:195,w:200,h:110,n:'Pi extension',d:'TypeScript',t:'.pi/extensions/mecris',info:`<p>Drives Mecris from the open-source Pi agent with any model. <code>/status</code> gives a deterministic five-line report without model tokens.</p>`},
+    {id:'harn',k:'container',x:485,y:195,w:200,h:110,n:'py_harness',d:'Python, Ollama',t:'py_harness/',info:`<p>Minimal local-first loop (&lt;1.5k context overhead) for Gemma on Ollama; an MCP client of the Python server.</p>`},
+    {id:'web',k:'container',x:735,y:195,w:200,h:110,n:'Web dashboard',d:'React + Vite SPA',t:'web/',info:`<p>Dashboard with Odometer, ReviewPump and MomentumVisualizer components. Calls Spin <code>/aggregate-status?full=true</code>, <code>/budget</code>, <code>/languages</code>, <code>/internal/cloud-sync</code>.</p>`},
+    {id:'and',k:'container',x:960,y:195,w:205,h:110,n:'Android app',d:'Kotlin, Compose',t:'mecris-go-project/',drill:'android',info:`<p>“Mecris Go”: reads Health Connect, runs WorkManager walk heuristics and local nags, syncs heartbeats/walks/message events to Spin.</p>`},
+
+    {id:'sched',k:'container',x:35,y:400,w:200,h:110,n:'Scheduler',d:'APScheduler, in-process',t:'scheduler.py',info:`<p><code>MecrisScheduler</code> runs walk sync and reminder jobs inside the MCP server, with leader election through the <code>scheduler_election</code> table so only one host fires.</p>`},
+    {id:'mcp',k:'container',x:280,y:390,w:300,h:130,n:'Python MCP server',d:'FastMCP + FastAPI, ~45 tools',t:'mcp_server.py, services/',drill:'mcpcomp',info:`<p>The local den. Exposes MCP tools over stdio (<code>uv run mcp_server.py --stdio</code>) and HTTP on :8000 (<code>/health</code>). Aggregates Beeminder, budgets, walks, language reviews, weather and spend into narrator context.</p>`},
+    {id:'spin',k:'container',x:640,y:390,w:300,h:130,n:'Spin sync-service',d:'Rust → WASM, Fermyon / Akamai',t:'mecris-go-spin/sync-service',drill:'spincomp',info:`<p>The always-on cloud hub (<code>mecris-sync-v2</code> v0.3.0). Serves the phone and web, runs reminder gates and Twilio sends, verifies phone numbers, mirrors Helix balance.</p>`},
+    {id:'wasm',k:'container',x:975,y:390,w:190,h:130,n:'WASM side components',d:'review-pump, nag-engine, goal-type, majesty-cake, arabic-skip-counter',t:'mecris-go-spin/*',info:`<p>Shared logic compiled to WASM so the Den and the Town compute the same answers. <code>review-pump</code> is routed at <code>/internal/review-pump-status</code>; others are mostly libraries or commented-out routes.</p>`},
+
+    {id:'core',k:'legacy',x:35,y:610,w:200,h:120,n:'mecris-core',d:'Rust lib (uniffi) + budget-governor bin',t:'mecris-core/',info:`<p>A uniffi crate meant to share the budget governor with Kotlin/Python. No consumer outside the crate was found in the repo; the Python governor lives in <code>services/budget_governor.py</code>.</p>`},
+    {id:'contracts',k:'container',x:280,y:610,w:220,h:120,n:'contracts/',d:'JSON truth tables',t:'pulse roles, nag damping, Claude plan cases',info:`<p>Shared fixtures read in place by Python, Rust and Kotlin tests. Changing a value means making every arm's tests pass; a mismatch is a parity bug.</p>`},
+    {id:'neon',k:'db',x:560,y:610,w:260,h:120,n:'Neon Postgres',d:'goals, walks, usage, message events, scheduler_election',info:`<p>The forest floor. Hosted outside, but every container's state lives here.</p>`},
+    {id:'bfw',k:'legacy',x:880,y:610,w:280,h:120,n:'boris-fiona-walker',d:'Earlier Spin walk-reminder app',t:'GitHub cron → Spin → Twilio SMS',info:`<p>The original single-purpose walk reminder; its role has moved into the sync-service reminder gates.</p>`},
+
+    {id:'pid',k:'ext',x:20,y:830,w:190,h:100,n:'PocketID',d:'OIDC'},
+    {id:'ext3',k:'ext',x:240,y:830,w:300,h:100,n:'Beeminder · Clozemaster · OpenWeather',d:'goal + context APIs'},
+    {id:'tw',k:'ext',x:570,y:830,w:180,h:100,n:'Twilio',d:'WhatsApp + SMS'},
+    {id:'llm',k:'ext',x:780,y:830,w:200,h:100,n:'LLM providers',d:'Anthropic, Groq, OpenRouter, Helix'},
+    {id:'obs',k:'ext',x:1010,y:830,w:170,h:100,n:'Obsidian',d:''},
+  ],
+  edges:[
+    ['op','cli','runs'],['op','web','browses'],['op','and','carries'],
+    ['agents','mcp','MCP stdio'],['pi','mcp','bridges'],['harn','mcp','MCP client'],['cli','mcp','imports'],
+    ['gh','mcp','pytest, bot'],['akcron','spin','trigger-reminders'],['and','hc','reads'],
+    ['web','spin','HTTPS JSON'],['and','spin','heartbeat, walks, events'],
+    ['mcp','sched','hosts'],['mcp','neon','SQL'],['sched','neon','election'],['spin','neon','SQL'],['cli','neon','sync check'],
+    ['spin','wasm','internal routes'],['mcp','ext3','HTTP'],['spin','ext3','HTTP'],['mcp','tw','send nag'],['spin','tw','send nag'],
+    ['mcp','llm','usage'],['spin','llm','Helix balance'],['mcp','obs','notes'],
+    ['cli','pid','PKCE'],['and','pid','AppAuth'],['spin','pid','JWKS verify'],
+    ['bfw','tw','SMS'],
+  ]
+},
+
+mcpcomp:{
+  title:'3a · MCP server components', vb:[1200,820], parent:'container',
+  intro:{name:'Python MCP server — components',tag:'Level 3',html:`<p><code>mcp_server.py</code> registers ~45 <code>@mcp.tool</code> functions and FastAPI routes, then delegates to modules in <code>services/</code> and a handful of root-level trackers.</p>`},
+  bounds:[{x:15,y:150,w:1170,h:510,l:'Python MCP server [container]'}],
+  nodes:[
+    {id:'agents',k:'ext',x:300,y:25,w:240,h:95,n:'Agent harnesses',d:'MCP stdio'},
+    {id:'http',k:'ext',x:660,y:25,w:240,h:95,n:'HTTP clients',d:':8000 /health, auth'},
+
+    {id:'tools',k:'component',x:390,y:175,w:420,h:95,n:'Tool surface',d:'FastMCP tools + FastAPI app',t:'mcp_server.py',info:`<p>get_narrator_context, get_beeminder_status, budget_governor_*, record_groq_reading, trigger_reminder_check, search_bookmarks, ask_mecris, export/delete_user_data… plus <code>auth_service</code> bearer guard for HTTP.</p>`},
+
+    {id:'narr',k:'component',x:35,y:315,w:210,h:105,n:'Narrator & coaching',d:'context, coaching, prompts',t:'coaching_service, prompt_manager',info:`<p>Builds the narrator context the agents read first, and coaching insights.</p>`},
+    {id:'goals',k:'component',x:265,y:315,w:210,h:105,n:'Goal tracking',d:'Beeminder client, road math',t:'beeminder_client.py, beeminder_road.py, usage_tracker.py',info:`<p>Beeminder goals, safety buffers, odometer @TARE handling, local goals list.</p>`},
+    {id:'lang',k:'component',x:495,y:315,w:210,h:105,n:'Language review pump',d:'Clozemaster sync, Arabic skip counter',t:'review_pump*, language_sync_service',info:`<p>Computes the review-pump lever and pushes Clozemaster progress to Beeminder.</p>`},
+    {id:'budget',k:'component',x:725,y:315,w:210,h:105,n:'Budget governor',d:'spend caps across providers',t:'budget_governor, token_bank, virtual_budget_manager',info:`<p>Neon-backed governor with check / gate / recommend / record; reconciles Anthropic, Groq, OpenRouter and Helix spend; Claude plan usage.</p>`},
+    {id:'remind',k:'component',x:955,y:315,w:210,h:105,n:'Reminders & nags',d:'smart nag, send guard',t:'reminder_service, smart_nag, twilio_sender',info:`<p>Decides whether to nag and sends WhatsApp/SMS; respects <code>nag_damping_cases.json</code>.</p>`},
+
+    {id:'rag',k:'component',x:35,y:470,w:210,h:105,n:'RAG & bookmarks',d:'semantic index, ask_mecris',t:'rag_*, semantic_index, tools/chrome_bookmarks',info:`<p>Indexes Chrome bookmarks and answers questions over them.</p>`},
+    {id:'health',k:'component',x:265,y:470,w:210,h:105,n:'Health & pulse',d:'system health, Neon sync check',t:'health_checker, neon_sync_checker',info:`<p>Pulse roles from <code>contracts/pulse_roles.json</code>.</p>`},
+    {id:'weather',k:'component',x:495,y:470,w:210,h:105,n:'Weather & walks',d:'weather, timezone, walk cache',t:'weather_service, timezone_service, walk_cache_listener',info:``},
+    {id:'sec',k:'component',x:725,y:470,w:210,h:105,n:'Auth & secrets',d:'OIDC, encryption, credentials',t:'auth_*, encryption_service, secret_manager, credentials_manager',info:`<p>AES-256-GCM for PII at rest.</p>`},
+    {id:'sched',k:'component',x:955,y:470,w:210,h:105,n:'Scheduler',d:'APScheduler jobs, leader election',t:'scheduler.py',info:``},
+
+    {id:'neon',k:'db',x:420,y:700,w:360,h:95,n:'Neon Postgres',d:''},
+    {id:'bee',k:'ext',x:20,y:700,w:180,h:95,n:'Beeminder / Clozemaster',d:''},
+    {id:'tw',k:'ext',x:215,y:700,w:180,h:95,n:'Twilio',d:''},
+    {id:'llm',k:'ext',x:805,y:700,w:180,h:95,n:'LLM providers',d:''},
+    {id:'ow',k:'ext',x:1000,y:700,w:180,h:95,n:'OpenWeather / PocketID',d:''},
+  ],
+  edges:[
+    ['agents','tools','tool calls'],['http','tools','REST'],
+    ['tools','narr',''],['tools','goals',''],['tools','lang',''],['tools','budget',''],['tools','remind',''],
+    ['narr','goals','reads'],['lang','goals','posts datapoints'],['sched','remind','fires'],
+    ['goals','bee','API'],['lang','bee','scrape'],['remind','tw','send'],['budget','llm','usage'],
+    ['weather','ow',''],['sec','ow','OIDC'],['budget','neon',''],['health','neon',''],['sched','neon','election'],
+  ]
+},
+
+spincomp:{
+  title:'3b · Spin sync-service components', vb:[1200,800], parent:'container',
+  intro:{name:'Spin sync-service — components',tag:'Level 3',html:`<p>A single Rust WASM component handles <code>/...</code>; <code>lib.rs</code> routes to handlers backed by small modules. Outbound hosts are pinned in <code>spin.toml</code>: Postgres, Beeminder, Clozemaster, Twilio, OpenWeather, PocketID, Helix.</p>`},
+  bounds:[{x:15,y:150,w:1170,h:490,l:'Spin sync-service [container]'}],
+  nodes:[
+    {id:'and',k:'container',x:120,y:25,w:220,h:95,n:'Android app',d:''},
+    {id:'web',k:'container',x:400,y:25,w:220,h:95,n:'Web dashboard',d:''},
+    {id:'akcron',k:'ext',x:680,y:25,w:200,h:95,n:'Akamai cron',d:''},
+    {id:'twin',k:'ext',x:940,y:25,w:220,h:95,n:'Twilio webhooks',d:'inbound + status'},
+
+    {id:'router',k:'component',x:360,y:175,w:480,h:95,n:'HTTP router + auth',d:'JWT via JWKS, internal API key',t:'lib.rs',info:`<p>Public: <code>/health /version /heartbeat /walks /languages /budget /profile /claude-plan /aggregate-status /helix-balance/request</code>.<br>Internal: <code>/internal/trigger-reminders, cloud-sync, failover-sync, twilio-webhook, twilio-status, log-message(-event), weather-heuristic, request/confirm-phone-verification</code>.</p>`},
+
+    {id:'gates',k:'component',x:35,y:320,w:210,h:105,n:'Reminder gates',d:'nag damping, stand-down',t:'gates.rs',info:`<p>Owner of <code>nag_damping_cases.json</code>. Stands down cloud walk reminders while the phone heartbeat is younger than <code>reminder_standdown_minutes</code> (240).</p>`},
+    {id:'pulse',k:'component',x:265,y:320,w:210,h:105,n:'Pulse',d:'aggregate status',t:'pulse.rs',info:`<p>Owner of <code>pulse_roles.json</code>; serves <code>/aggregate-status</code>.</p>`},
+    {id:'events',k:'component',x:495,y:320,w:210,h:105,n:'Message events',d:'send log, Twilio status',t:'events.rs, outcome.rs',info:``},
+    {id:'pace',k:'component',x:725,y:320,w:210,h:105,n:'Pace & solar',d:'goal pace, daylight windows',t:'pace.rs, solar.rs',info:``},
+    {id:'claude',k:'component',x:955,y:320,w:210,h:105,n:'Claude plan',d:'mirrors Python reference',t:'claude_plan.rs',info:`<p>Tested against <code>claude_plan_cases.json</code>.</p>`},
+
+    {id:'pump',k:'container',x:150,y:490,w:260,h:110,n:'review-pump component',d:'separate WASM',t:'/internal/review-pump-status',info:``},
+    {id:'crypto',k:'component',x:470,y:490,w:260,h:110,n:'Crypto & verification',d:'AES-GCM, phone verify',t:'lib.rs',info:``},
+    {id:'helix',k:'component',x:790,y:490,w:260,h:110,n:'Integrations',d:'Beeminder, Clozemaster, weather, Helix',t:'lib.rs',info:``},
+
+    {id:'neon',k:'db',x:420,y:690,w:360,h:90,n:'Neon Postgres',d:''},
+    {id:'tw',k:'ext',x:60,y:690,w:220,h:90,n:'Twilio API',d:''},
+    {id:'apis',k:'ext',x:880,y:690,w:280,h:90,n:'Beeminder · Clozemaster · OpenWeather · Helix',d:''},
+  ],
+  edges:[
+    ['and','router','heartbeat, walks'],['web','router','aggregate-status'],['akcron','router','trigger-reminders'],['twin','router','webhook'],
+    ['router','gates',''],['router','pulse',''],['router','events',''],['router','pace',''],['router','claude',''],
+    ['router','pump','route'],['router','crypto',''],['router','helix',''],
+    ['gates','tw','WhatsApp'],['events','neon',''],['pulse','neon',''],['helix','apis',''],['crypto','neon',''],
+  ]
+},
+
+android:{
+  title:'3c · Android components', vb:[1200,720], parent:'container',
+  intro:{name:'Android app — components',tag:'Level 3',html:`<p><code>com.mecris.go</code>: Compose UI over WorkManager jobs. The phone nags locally first; cloud reminders stand down while its heartbeat is fresh.</p>`},
+  bounds:[{x:15,y:140,w:1170,h:420,l:'Android app [container]'}],
+  nodes:[
+    {id:'op',k:'person',x:80,y:20,w:200,h:90,n:'Operator',d:''},
+    {id:'hc',k:'ext',x:900,y:20,w:240,h:90,n:'Health Connect',d:''},
+    {id:'ui',k:'component',x:35,y:170,w:260,h:105,n:'Compose UI',d:'MainActivity, pulse & Claude plan cards',t:'MainActivity.kt, ui/',info:``},
+    {id:'auth',k:'component',x:320,y:170,w:260,h:105,n:'Auth',d:'PocketID AppAuth, error DB',t:'auth/',info:``},
+    {id:'backend',k:'component',x:605,y:170,w:260,h:105,n:'Backend selector',d:'Fermyon / Akamai failover',t:'BackendManager.kt, BackendSelector.kt',info:``},
+    {id:'brain',k:'component',x:890,y:170,w:260,h:105,n:'SovereignBrain',d:'on-device reasoning',t:'ai/SovereignBrain.kt',info:``},
+    {id:'health',k:'component',x:35,y:330,w:340,h:115,n:'Walk heuristics & nags',d:'WorkManager workers, suppression, copy',t:'health/ (WalkHeuristicsWorker, DelayedNagWorker, NagCopy)',info:``},
+    {id:'sync',k:'component',x:420,y:330,w:340,h:115,n:'Sync',d:'API client, message-event queue, review pump',t:'sync/ (SyncServiceApi, MessageEventUploadWorker, ReviewPumpCore)',info:`<p>Contract-tested against <code>spin_heartbeat_response.json</code> and friends.</p>`},
+    {id:'store',k:'component',x:805,y:330,w:345,h:115,n:'Local storage',d:'encrypted prefs, Room, raw GPS stays here',t:'PersistenceManager',info:``},
+    {id:'spin',k:'container',x:400,y:610,w:400,h:90,n:'Spin sync-service',d:''},
+    {id:'pid',k:'ext',x:60,y:610,w:220,h:90,n:'PocketID',d:''},
+  ],
+  edges:[
+    ['op','ui','taps'],['ui','auth',''],['ui','backend',''],['ui','brain',''],['health','hc','reads'],
+    ['health','sync','events'],['sync','backend','base URL'],['sync','spin','HTTPS'],['auth','pid','OIDC'],['sync','store',''],['health','ui','notifications'],
+  ]
+}
+};
+
+const ORDER=['context','container','mcpcomp','spincomp','android'];
+const svg=document.getElementById('svg'), info=document.getElementById('info');
+const NS='http://www.w3.org/2000/svg';
+let cur='context', sel=null;
+
+function el(tag,attrs,parent){const e=document.createElementNS(NS,tag);for(const k in attrs)e.setAttribute(k,attrs[k]);if(parent)parent.appendChild(e);return e}
+const css=v=>getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+
+function wrap(text,maxChars){const w=text.split(/\s+/),lines=[];let l='';for(const x of w){if((l+' '+x).trim().length>maxChars&&l){lines.push(l);l=x}else l=(l+' '+x).trim()}if(l)lines.push(l);return lines}
+
+function clip(a,b){ // point on rect a boundary toward center of b
+  const ax=a.x+a.w/2,ay=a.y+a.h/2,bx=b.x+b.w/2,by=b.y+b.h/2,dx=bx-ax,dy=by-ay;
+  const sx=dx?(a.w/2)/Math.abs(dx):Infinity, sy=dy?(a.h/2)/Math.abs(dy):Infinity, s=Math.min(sx,sy);
+  return [ax+dx*s,ay+dy*s];
+}
+
+function render(){
+  const L=LEVELS[cur];
+  svg.innerHTML='';
+  svg.setAttribute('viewBox',`0 0 ${L.vb[0]} ${L.vb[1]}`);
+  const defs=el('defs',{},svg);
+  const m=el('marker',{id:'arr',viewBox:'0 0 10 10',refX:9,refY:5,markerWidth:8,markerHeight:8,orient:'auto-start-reverse'},defs);
+  el('path',{d:'M0,0 L10,5 L0,10 z',fill:css('--line')},m);
+  const mh=el('marker',{id:'arrh',viewBox:'0 0 10 10',refX:9,refY:5,markerWidth:8,markerHeight:8,orient:'auto-start-reverse'},defs);
+  el('path',{d:'M0,0 L10,5 L0,10 z',fill:css('--hi')},mh);
+
+  (L.bounds||[]).forEach(b=>{el('rect',{class:'bound',x:b.x,y:b.y,width:b.w,height:b.h,rx:12},svg);const t=el('text',{class:'boundlbl',x:b.x+12,y:b.y+b.h-10},svg);t.textContent=b.l});
+
+  const byId=Object.fromEntries(L.nodes.map(n=>[n.id,n]));
+  const eg=el('g',{},svg), lg=el('g',{id:'lbl'},svg), ng=el('g',{},svg); el('g',{id:'top'},svg);
+  L.edges.forEach(([f,t,lab],i)=>{
+    const a=byId[f],b=byId[t]; if(!a||!b) return;
+    const [x1,y1]=clip(a,b),[x2,y2]=clip(b,a);
+    const g=el('g',{class:'edge','data-f':f,'data-t':t},eg);
+    el('path',{d:`M${x1},${y1} L${x2},${y2}`,'marker-end':'url(#arr)'},g);
+    if(lab){
+      const mx=(x1+x2)/2,my=(y1+y2)/2;
+      const lgp=el('g',{class:'edge','data-f':f,'data-t':t},lg);
+      const tw=lab.length*5.8+8;
+      el('rect',{class:'lblbg',x:mx-tw/2,y:my-9,width:tw,height:16,rx:3},lgp);
+      const tx=el('text',{class:'elabel',x:mx,y:my+3,'text-anchor':'middle'},lgp);tx.textContent=lab;
+    }
+  });
+  L.nodes.forEach(n=>{
+    const k=KIND[n.k], fill=css(k.c), fg=n.k==='component'?'#0d2a46':'#fff';
+    const g=el('g',{class:'node','data-id':n.id,tabindex:0},ng);
+    if(n.k==='db'){
+      const r=12;
+      el('path',{class:'box',d:`M${n.x},${n.y+r} a${n.w/2},${r} 0 0 1 ${n.w},0 v${n.h-2*r} a${n.w/2},${r} 0 0 1 -${n.w},0 z`,fill,stroke:'transparent'},g);
+      el('path',{d:`M${n.x},${n.y+r} a${n.w/2},${r} 0 0 0 ${n.w},0`,fill:'none',stroke:'rgba(255,255,255,.5)'},g);
+    } else if(n.k==='person'){
+      el('rect',{class:'box',x:n.x,y:n.y+18,width:n.w,height:n.h-18,rx:22,fill,stroke:'transparent'},g);
+      el('circle',{cx:n.x+n.w/2,cy:n.y+16,r:16,fill,stroke:css('--panel'),'stroke-width':2},g);
+    } else {
+      el('rect',{class:'box',x:n.x,y:n.y,width:n.w,height:n.h,rx:8,fill,stroke:'transparent'},g);
+    }
+    const cx=n.x+n.w/2; let y=n.y+(n.k==='person'?44:22);
+    const name=el('text',{x:cx,y,'text-anchor':'middle',fill:fg,'font-weight':700,'font-size':14},g);name.textContent=n.n+(n.drill?' ⤵':'');
+    y+=15;
+    const kt=el('text',{x:cx,y,'text-anchor':'middle',fill:fg,'font-size':11,opacity:.8},g);kt.textContent=`[${k.t}${n.t&&n.k!=='ext'?'':''}]`;
+    const maxc=Math.floor(n.w/6.4);
+    wrap(n.d||'',maxc).slice(0,3).forEach(line=>{y+=15;const t=el('text',{x:cx,y,'text-anchor':'middle',fill:fg,'font-size':12},g);t.textContent=line});
+    if(n.t&&y+15<n.y+n.h-4){y+=15;const t=el('text',{x:cx,y,'text-anchor':'middle',fill:fg,'font-size':10.5,opacity:.75,'font-family':'ui-monospace,Menlo,monospace'},g);t.textContent=n.t.length>maxc*1.1?n.t.slice(0,Math.floor(maxc*1.1)-1)+'…':n.t}
+    g.addEventListener('click',e=>{e.stopPropagation();select(n.id)});
+    g.addEventListener('dblclick',()=>{if(n.drill)go(n.drill)});
+    g.addEventListener('keydown',e=>{if(e.key==='Enter')n.drill?go(n.drill):select(n.id)});
+  });
+  svg.onclick=()=>select(null);
+  renderTabs();renderCrumbs();renderLegend();select(null);
+}
+
+function select(id){
+  sel=id;const L=LEVELS[cur];
+  svg.querySelectorAll('.node').forEach(g=>{g.classList.toggle('sel',g.dataset.id===id);g.classList.remove('dim')});
+  svg.querySelectorAll('.edge').forEach(g=>{const hot=id&&(g.dataset.f===id||g.dataset.t===id);g.classList.toggle('hot',!!hot);g.classList.toggle('dim',!!id&&!hot);const p=g.querySelector('path[marker-end]');if(p)p.setAttribute('marker-end',hot?'url(#arrh)':'url(#arr)')});
+  const top=svg.querySelector('#top'),lbl=svg.querySelector('#lbl');[...top.children].forEach(c=>lbl.appendChild(c));
+  if(id)[...lbl.children].filter(g=>g.dataset.f===id||g.dataset.t===id).forEach(g=>top.appendChild(g));
+  if(id){const near=new Set([id]);L.edges.forEach(([f,t])=>{if(f===id)near.add(t);if(t===id)near.add(f)});svg.querySelectorAll('.node').forEach(g=>g.classList.toggle('dim',!near.has(g.dataset.id)))}
+  if(!id){const I=L.intro;info.innerHTML=`<h2>${I.name}</h2><span class="tag">${I.tag}</span>${I.html}<p class="sub" style="color:var(--muted)">Click a box to highlight its relationships.</p>`;return}
+  const n=L.nodes.find(x=>x.id===id),k=KIND[n.k];
+  const out=L.edges.filter(e=>e[0]===id).map(e=>`<li>→ ${L.nodes.find(x=>x.id===e[1]).n}${e[2]?` <span style="color:var(--muted)">(${e[2]})</span>`:''}</li>`).join('');
+  const inn=L.edges.filter(e=>e[1]===id).map(e=>`<li>← ${L.nodes.find(x=>x.id===e[0]).n}${e[2]?` <span style="color:var(--muted)">(${e[2]})</span>`:''}</li>`).join('');
+  info.innerHTML=`<h2>${n.n}</h2><span class="tag">${k.t}</span>${n.d?`<p>${n.d}</p>`:''}${n.t?`<p><code>${n.t}</code></p>`:''}${n.info||''}${out||inn?`<p><b>Relationships</b></p><ul>${out}${inn}</ul>`:''}${n.drill?`<button class="drill" onclick="go('${n.drill}')">Open ${LEVELS[n.drill].title} ⤵</button>`:''}`;
+}
+
+function go(l){cur=l;location.hash=l;render()}
+function renderTabs(){const nav=document.getElementById('tabs');nav.innerHTML='';ORDER.forEach(l=>{const b=document.createElement('button');b.textContent=LEVELS[l].title;b.className=l===cur?'on':'';b.onclick=()=>go(l);nav.appendChild(b)})}
+function renderCrumbs(){const path=[];let l=cur;while(l){path.unshift(l);l=LEVELS[l].parent}document.getElementById('crumbs').innerHTML=path.map((p,i)=>i<path.length-1?`<a onclick="go('${p}')">${LEVELS[p].title}</a>`:`<b>${LEVELS[p].title}</b>`).join(' › ')}
+function renderLegend(){const used=new Set(LEVELS[cur].nodes.map(n=>n.k));document.getElementById('legend').innerHTML=Object.entries(KIND).filter(([k])=>used.has(k)).map(([k,v])=>`<span><i style="background:${css(v.c)}"></i>${v.t}</span>`).join('')+'<span>⤵ double-click to drill in</span>'}
+
+const h=location.hash.slice(1);if(LEVELS[h])cur=h;
+render();
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change',render);
+</script>
+</body>
+</html>
