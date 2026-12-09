@@ -50,6 +50,23 @@ _HEADERS_UA = "helix-billing-lever/1.0 (Mecris; task-588)"
 # org_id -> (monotonic_ts, wallet dict). Process-local; single leader runs it.
 _CACHE: dict = {}
 
+# Why the newest fetch failed, in the edge's last_error shape ("status 401: <body>");
+# None after a success. get_wallet keeps returning None on failure, by contract.
+_LAST_ERROR: Optional[str] = None
+
+
+def last_error() -> Optional[str]:
+    """Why the newest get_wallet fetch failed, or None if it succeeded."""
+    return _LAST_ERROR
+
+
+def _failed(reason: Optional[str]) -> None:
+    """Record why the fetch failed; None records a success."""
+    global _LAST_ERROR
+    _LAST_ERROR = reason
+    if reason:
+        logger.debug("Helix wallet fetch failed: %s", reason)
+
 
 def _auth_token() -> str:
     return os.getenv("HELIX_BILLING_API_TOKEN") or os.getenv("USER_API_TOKEN") or ""
@@ -87,7 +104,7 @@ def get_wallet(force: bool = False) -> Optional[dict]:
 
     token = _auth_token()
     if not token:
-        logger.debug("No Helix billing token set; skipping wallet fetch.")
+        _failed("no Helix billing token set")
         return None
 
     url = f"{_base_url()}/api/v1/wallet"
@@ -103,11 +120,12 @@ def get_wallet(force: bool = False) -> Optional[dict]:
             timeout=5,
         )
         if resp.status_code != 200:
-            logger.debug("Helix /api/v1/wallet returned status %s", resp.status_code)
+            snippet = str(getattr(resp, "text", "") or "")[:200].strip()
+            _failed(f"status {resp.status_code}: {snippet}")
             return None
         data = resp.json()
         if not isinstance(data, dict) or data.get("balance") is None:
-            logger.debug("Helix wallet response has no parseable 'balance' key")
+            _failed("no balance key in the wallet response")
             return None
         wallet = {
             "balance": float(data["balance"]),
@@ -118,9 +136,10 @@ def get_wallet(force: bool = False) -> Optional[dict]:
             "fetched_at": now,
         }
         _CACHE[org] = (now, wallet)
+        _failed(None)
         return wallet
     except Exception as exc:  # noqa: BLE001 — by contract: nothing escapes
-        logger.debug("Helix wallet fetch failed: %s", exc)
+        _failed(f"{type(exc).__name__}: {exc}")
         return None
 
 

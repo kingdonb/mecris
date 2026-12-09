@@ -16,6 +16,7 @@ All notable changes to Mecris are documented here.
 ### Fixed
 
 - **Helix `burned_today` counts the spend across midnight.** Its baseline was today's first balance reading, so whatever was spent between the last sync before midnight (ET) and the first one after it fell on no day. On 2026-12-09 that was $1.30, and `burned_today` read $0.77 against a real $2.07. The baseline is now the last reading before today, the same one `spent_this_period` already used, with today's first reading only when there is nothing earlier. The edge (`POST /helix-balance/request`) now computes `burned_today` and `inflow` by the same rule and returns them beside `last_balance`.
+- **A failed Helix balance read says why, and the dark alert counts every failure.** The laptop logged failed reads with no reason, while the edge's rows said `status 401: error getting API key: not found`. `helix_billing.last_error()` now keeps the reason, and the failed row stores it in `last_error`. The consecutive-failure count was kept in memory and started at 0 in each new process, so during the 2026-12-09 outage four failures in a row reported 1 and the `helix_balance_dark` alert (2 or more) never fired. It is now the number of failed rows since the newest good one in `helix_balance_log`, which includes the edge's.
 - A record-tool test had a weekly reset date written in, and began failing once that date passed.
 
 ## [0.3.0] — 2026-11-14 — Reminders only when they should

@@ -60,9 +60,6 @@ logger = logging.getLogger(__name__)
 
 GOAL_SLUG = os.getenv("HELIX_BEEMINDER_GOAL", "helix-ml")
 
-# ---- consecutive-failure pulse (R6) — process-local counter, leader runs it ----
-_CONSECUTIVE_FETCH_FAILURES = 0
-
 _env_loaded = False
 
 
@@ -351,20 +348,40 @@ def _fetch_start_of_day_balance(user_id: str, day: str) -> Optional[float]:
 
 
 def _insert_row(user_id: str, *, day: str, balance: Optional[float], delta: Optional[float],
-                source: str, fetch_status: str, inflow: bool) -> int:
+                source: str, fetch_status: str, inflow: bool,
+                last_error: Optional[str] = None) -> int:
     url = _neon_url()
     if not url or psycopg2 is None:
         raise RuntimeError("NEON_DB_URL not set — cannot log the reading (R2)")
     with psycopg2.connect(url) as conn:
         with conn.cursor() as cur:
             cur.execute(
-                "INSERT INTO helix_balance_log (user_id, day, balance, delta, source, fetch_status, inflow) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id",
-                (user_id, day, balance, delta, source, fetch_status, inflow),
+                "INSERT INTO helix_balance_log "
+                "(user_id, day, balance, delta, source, fetch_status, inflow, last_error) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
+                (user_id, day, balance, delta, source, fetch_status, inflow, last_error),
             )
             rid = cur.fetchone()[0]
             conn.commit()
     return rid
+
+
+def _count_failures_since_last_ok(user_id: str) -> int:
+    """Failed readings since the newest ok one, from the log: the edge's and every
+    laptop process's. A count kept in memory started at 0 in each new process, so
+    on 2026-12-09 four failures in a row reported 1 and the dark alert never fired."""
+    url = _neon_url()
+    if not url or psycopg2 is None:
+        return 0
+    with psycopg2.connect(url) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT COUNT(*) FROM helix_balance_log WHERE user_id = %s AND fetch_status = 'failed' "
+                "AND ts > COALESCE((SELECT MAX(ts) FROM helix_balance_log "
+                "WHERE user_id = %s AND fetch_status = 'ok'), '-infinity'::timestamptz)",
+                (user_id, user_id),
+            )
+            return int(cur.fetchone()[0])
 
 
 def _mark_pushed(row_id: int, pushed_value: float) -> None:
@@ -439,7 +456,6 @@ async def sync_helix_balance_to_beeminder(
     Returns {ok, balance, pushed, reason, readback?}. A fetch failure is LOGGED
     as fetch_status='failed' (balance NULL) and pushes NOTHING.
     """
-    global _CONSECUTIVE_FETCH_FAILURES
     _ensure_env()  # tokens/env must be loaded BEFORE the first wallet fetch
     from scripts import helix_billing
     await asyncio.to_thread(provision_helix_token, user_id)  # edge-primary enablement (best-effort)
@@ -449,17 +465,21 @@ async def sync_helix_balance_to_beeminder(
 
     wallet = await asyncio.to_thread(helix_billing.get_wallet, True)  # force fresh; M3 gate
     if wallet is None or wallet.get("balance") is None:
-        _CONSECUTIVE_FETCH_FAILURES += 1
+        why = helix_billing.last_error()
         row_id = await asyncio.to_thread(
             _insert_row, user_id, day=day, balance=None, delta=None,
-            source=source, fetch_status="failed", inflow=False)
+            source=source, fetch_status="failed", inflow=False, last_error=why)
         await asyncio.to_thread(_mark_requests_processed, user_id)
-        if _CONSECUTIVE_FETCH_FAILURES >= 2:
-            await _alert_balance_dark(user_id, _CONSECUTIVE_FETCH_FAILURES)
+        try:
+            failures = await asyncio.to_thread(_count_failures_since_last_ok, user_id)
+        except Exception as exc:  # counting is best-effort; the row is already logged
+            logger.debug("helix failure count unavailable: %s", exc)
+            failures = 1
+        if failures >= 2:
+            await _alert_balance_dark(user_id, failures)
         return {"ok": False, "balance": None, "pushed": False, "row_id": row_id,
-                "reason": "wallet fetch failed (logged; nothing pushed)",
-                "consecutive_failures": _CONSECUTIVE_FETCH_FAILURES}
-    _CONSECUTIVE_FETCH_FAILURES = 0
+                "reason": f"wallet fetch failed: {why or 'unknown'} (logged; nothing pushed)",
+                "consecutive_failures": failures}
 
     balance = float(wallet["balance"])
     value = round(balance, 2)
