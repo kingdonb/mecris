@@ -517,8 +517,13 @@ async fn handle_helix_balance_request_post(req: Request) -> anyhow::Result<Respo
         let t = match &rs[0][1] { DbValue::Str(s) => Some(s.clone()), _ => None };
         (b, t)
     };
-    #[derive(Serialize)] struct HelixBalanceRequestResp { status: String, requested: bool, last_balance: Option<String>, last_reading_ts: Option<String>, pushed: bool, synced: bool, wallet_error: Option<String> }
-    json_response(200, &HelixBalanceRequestResp { status: "success".to_string(), requested: true, last_balance, last_reading_ts: last_ts, pushed, synced, wallet_error })
+    // burned_today against the newest reading, from yesterday's last reading (Python twin's rule).
+    let (burned_today, inflow) = match last_balance.as_deref().and_then(|b| b.parse::<f64>().ok()) {
+        Some(cur) => helix_burned_today(fetch_helix_start_of_day(&uid, &helix_daystamp(), &conn).await, cur),
+        None => (None, false),
+    };
+    #[derive(Serialize)] struct HelixBalanceRequestResp { status: String, requested: bool, last_balance: Option<String>, last_reading_ts: Option<String>, burned_today: Option<f64>, inflow: bool, pushed: bool, synced: bool, wallet_error: Option<String> }
+    json_response(200, &HelixBalanceRequestResp { status: "success".to_string(), requested: true, last_balance, last_reading_ts: last_ts, burned_today, inflow, pushed, synced, wallet_error })
 }
 
 // ---- Edge-primary Helix balance sync (task 588) ----------------------------
@@ -527,6 +532,36 @@ async fn handle_helix_balance_request_post(req: Request) -> anyhow::Result<Respo
 // Python twin so a racing leader run dedupes at Beeminder (422 = already in).
 fn helix_daystamp() -> String {
     match "US/Eastern".parse::<chrono_tz::Tz>() { Ok(tz) => chrono::Utc::now().with_timezone(&tz).format("%Y-%m-%d").to_string(), Err(_) => chrono::Utc::now().format("%Y-%m-%d").to_string() }
+}
+
+/// burned_today's baseline: the newest ok reading before today, else today's first.
+/// Twin of scripts/helix_balance_scraper.py::_fetch_start_of_day_balance. Taking
+/// today's first reading lost the spend between the syncs either side of midnight
+/// ($1.30 of a real $2.07 on 2026-12-09).
+fn helix_start_of_day(last_before_today: Option<f64>, first_today: Option<f64>) -> Option<f64> {
+    last_before_today.or(first_today)
+}
+
+/// (burned_today, inflow), rounded to 4 places like compute_scalars: a rise is a
+/// top-up landing, flagged and never counted as negative spend.
+fn helix_burned_today(start_of_day: Option<f64>, current: f64) -> (Option<f64>, bool) {
+    match start_of_day {
+        None => (None, false),
+        Some(sod) if sod < current => (Some(0.0), true),
+        Some(sod) => (Some(((sod - current) * 10000.0).round() / 10000.0), false),
+    }
+}
+
+async fn fetch_helix_start_of_day(uid: &str, day: &str, conn: &Connection) -> Option<f64> {
+    let one = |sql: &'static str| async move {
+        let rs = conn.query(sql, &[ParameterValue::Str(uid.to_string()), ParameterValue::Str(day.to_string())]).await.ok()?.collect().await.ok()?;
+        rs.first().and_then(|r| match &r[0] { DbValue::Str(s) => s.parse::<f64>().ok(), _ => None })
+    };
+    let before = one("SELECT balance::TEXT FROM helix_balance_log WHERE user_id = $1 AND fetch_status = 'ok' AND day < $2 ORDER BY ts DESC LIMIT 1").await;
+    let first = if before.is_some() { None } else {
+        one("SELECT balance::TEXT FROM helix_balance_log WHERE user_id = $1 AND fetch_status = 'ok' AND day = $2 ORDER BY ts ASC LIMIT 1").await
+    };
+    helix_start_of_day(before, first)
 }
 
 async fn fetch_helix_wallet(base: &str, token: &str) -> Result<f64, String> {

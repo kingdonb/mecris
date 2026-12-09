@@ -322,7 +322,12 @@ def _fetch_last_pushed(user_id: str) -> Optional[float]:
 
 
 def _fetch_start_of_day_balance(user_id: str, day: str) -> Optional[float]:
-    """First ok reading with day == today; else the newest ok reading before today."""
+    """The newest ok reading before today; else the first ok reading of today.
+
+    Yesterday's last reading is the baseline, the same one burned_since uses, so
+    spend between the last sync before midnight and the first one after it
+    counts today. Taking today's first reading lost that gap: $1.30 of a real
+    $2.07 on 2026-12-09, when the syncs either side of midnight were 38 min apart."""
     url = _neon_url()
     if not url or psycopg2 is None:
         return None
@@ -330,7 +335,7 @@ def _fetch_start_of_day_balance(user_id: str, day: str) -> Optional[float]:
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT balance FROM helix_balance_log "
-                "WHERE user_id = %s AND fetch_status = 'ok' AND day = %s ORDER BY ts ASC LIMIT 1",
+                "WHERE user_id = %s AND fetch_status = 'ok' AND day < %s ORDER BY ts DESC LIMIT 1",
                 (user_id, day),
             )
             row = cur.fetchone()
@@ -338,7 +343,7 @@ def _fetch_start_of_day_balance(user_id: str, day: str) -> Optional[float]:
                 return float(row[0])
             cur.execute(
                 "SELECT balance FROM helix_balance_log "
-                "WHERE user_id = %s AND fetch_status = 'ok' AND day < %s ORDER BY ts DESC LIMIT 1",
+                "WHERE user_id = %s AND fetch_status = 'ok' AND day = %s ORDER BY ts ASC LIMIT 1",
                 (user_id, day),
             )
             row = cur.fetchone()
