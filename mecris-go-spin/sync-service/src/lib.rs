@@ -2289,4 +2289,33 @@ mod tests {
         input.vacation_active = true;
         assert_eq!(serde_json::to_value(build_aggregate(input)).unwrap()["all_clear"], true);
     }
+
+    // --- burned_today baseline: yesterday's last reading (Python twin in lockstep) ---
+    #[test]
+    fn test_helix_start_of_day_prefers_last_reading_before_today() {
+        // Live log 2026-12-09: 583.8259 at 23:43 ET, today's first 582.5235 at 00:21 ET.
+        assert_eq!(helix_start_of_day(Some(583.8259), Some(582.5235)), Some(583.8259));
+        assert_eq!(helix_start_of_day(None, Some(582.5235)), Some(582.5235));
+        assert_eq!(helix_start_of_day(None, None), None);
+    }
+
+    #[test]
+    fn test_helix_burned_today_counts_the_midnight_gap() {
+        // $0.77 read with today's first reading as baseline; the real spend was $2.07.
+        assert_eq!(helix_burned_today(Some(583.8259), 581.7532), (Some(2.0727), false));
+        // A rise is a top-up: flagged, never negative spend.
+        assert_eq!(helix_burned_today(Some(500.0), 600.0), (Some(0.0), true));
+        assert_eq!(helix_burned_today(None, 581.7532), (None, false));
+    }
+
+    #[test]
+    fn test_helix_request_reports_burned_today_from_yesterdays_baseline() {
+        let src = include_str!("lib.rs");
+        let q = fn_body(src, "async fn fetch_helix_start_of_day(");
+        let before = q.find("day < $2").expect("reads the last reading before today");
+        let first = q.find("day = $2").expect("falls back to today's first reading");
+        assert!(before < first, "yesterday's last reading is the baseline, today's first only the fallback");
+        let h = fn_body(src, "async fn handle_helix_balance_request_post(");
+        assert!(h.contains("burned_today"), "the edge response carries burned_today");
+    }
 }

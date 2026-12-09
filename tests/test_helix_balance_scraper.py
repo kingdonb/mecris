@@ -434,3 +434,54 @@ def test_spend_stands_when_only_the_newest_reading_is_unreadable(monkeypatch):
     monkeypatch.setattr(scr, "burned_since", lambda user_id, start: 12.5)
     monkeypatch.setattr(scr, "_fetch_last_ok_row", boom)
     assert scr.spent_this_period("u", {"balance": 600.0, "period_start": NOW.timestamp()}) == 12.5
+
+
+def _fake_log(monkeypatch, scr, rows):
+    """A Neon double holding ok helix_balance_log rows as (ts, day, balance), oldest first.
+    It answers the two start-of-day queries by their WHERE clause on day."""
+    class FakeCur:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def execute(self, sql, params=None):
+            day = params[1]
+            if "day < %s" in sql:
+                hits = [r for r in rows if r[1] < day][-1:]
+            else:
+                hits = [r for r in rows if r[1] == day][:1]
+            self._row = (hits[0][2],) if hits else None
+        def fetchone(self): return self._row
+
+    class FakeConn:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def cursor(self): return FakeCur()
+
+    monkeypatch.setattr(scr, "_neon_url", lambda: "postgres://fake")
+    monkeypatch.setattr(scr.psycopg2, "connect", lambda url: FakeConn())
+
+
+def test_start_of_day_is_last_reading_before_the_day(monkeypatch):
+    """Spend between yesterday's last reading and today's first counts today.
+    Live log 2026-12-09: 583.8259 at 23:43 ET, then 582.5235 at 00:21 ET. Taking
+    today's first reading as the baseline lost the $1.30 between them, so
+    burned_today read $0.77 against a real $2.07."""
+    import scripts.helix_balance_scraper as scr
+    _fake_log(monkeypatch, scr, [
+        ("2026-12-09T03:58Z", "2026-12-08", 583.8893),
+        ("2026-12-09T04:43Z", "2026-12-08", 583.8259),
+        ("2026-12-09T05:21Z", "2026-12-09", 582.5235),
+        ("2026-12-09T05:34Z", "2026-12-09", 581.7532),
+    ])
+    sod = scr._fetch_start_of_day_balance("u", "2026-12-09")
+    assert sod == 583.8259
+    assert scr.compute_scalars(581.7532, sod, None)["burned_today"] == 2.0727
+
+
+def test_start_of_day_falls_back_to_first_reading_when_no_history(monkeypatch):
+    """With no reading before today, today's first reading is the baseline."""
+    import scripts.helix_balance_scraper as scr
+    _fake_log(monkeypatch, scr, [
+        ("2026-12-09T05:21Z", "2026-12-09", 582.5235),
+        ("2026-12-09T05:34Z", "2026-12-09", 581.7532),
+    ])
+    assert scr._fetch_start_of_day_balance("u", "2026-12-09") == 582.5235
