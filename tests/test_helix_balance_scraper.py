@@ -188,10 +188,11 @@ def neon(monkeypatch):
         # pushed_value NULL; reading the newest row made the gate oscillate).
         return state["last_pushed"]
 
-    def fake_insert(user_id, *, day, balance, delta, source, fetch_status, inflow):
+    def fake_insert(user_id, *, day, balance, delta, source, fetch_status, inflow,
+                    last_error=None):
         row = {"id": len(state["rows"]) + 1, "day": day, "balance": balance,
                "delta": delta, "source": source, "fetch_status": fetch_status,
-               "inflow": inflow, "pushed_value": None}
+               "inflow": inflow, "pushed_value": None, "last_error": last_error}
         state["rows"].append(row)
         if fetch_status == "ok":
             state["last_ok"] = {"ts": NOW, "day": day, "balance": balance,
@@ -212,7 +213,17 @@ def neon(monkeypatch):
 
     monkeypatch.setattr(scr, "_fetch_last_ok_row", fake_last_ok)
     monkeypatch.setattr(scr, "_fetch_last_pushed", fake_last_pushed)
+    def fake_failures_since_ok(user_id):
+        n = 0
+        for r in reversed(state["rows"]):
+            if r["fetch_status"] == "ok":
+                break
+            n += 1
+        return n
+
     monkeypatch.setattr(scr, "_insert_row", fake_insert)
+    monkeypatch.setattr(scr, "_count_failures_since_last_ok", fake_failures_since_ok,
+                        raising=False)
     monkeypatch.setattr(scr, "_mark_pushed", fake_mark_pushed)
     monkeypatch.setattr(scr, "_mark_requests_processed", fake_processed)
     return state
@@ -485,3 +496,29 @@ def test_start_of_day_falls_back_to_first_reading_when_no_history(monkeypatch):
         ("2026-12-09T05:34Z", "2026-12-09", 581.7532),
     ])
     assert scr._fetch_start_of_day_balance("u", "2026-12-09") == 582.5235
+
+
+def test_failed_fetch_row_records_the_reason(monkeypatch, neon):
+    """The failed row carries why, like the edge's rows do (row 755 had none)."""
+    monkeypatch.setattr("scripts.helix_billing.last_error",
+                        lambda: "status 401: error getting API key: not found")
+    run(monkeypatch, neon, [None])
+    assert neon["rows"][0]["last_error"] == "status 401: error getting API key: not found"
+
+
+def test_consecutive_failures_count_the_log_not_the_process(monkeypatch, neon):
+    """2026-12-09: three failed rows (edge and earlier processes) then a fresh
+    process failed and reported consecutive_failures 1, so the dark alert never
+    fired. The count is the failed rows since the newest ok row, from the log."""
+    for _ in range(3):
+        neon["rows"].append({"id": len(neon["rows"]) + 1, "fetch_status": "failed",
+                             "balance": None})
+    alerts = []
+
+    async def fake_alert(user_id, count):
+        alerts.append(count)
+
+    monkeypatch.setattr(scr, "_alert_balance_dark", fake_alert)
+    result, _ = run(monkeypatch, neon, [None])
+    assert result["consecutive_failures"] == 4
+    assert alerts == [4]
