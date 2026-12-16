@@ -1,7 +1,7 @@
 # HCAT Sandbox — Hardened Container for Autonomous Turns
 # Alpine 3.21 pinned by SHA256 digest (amd64, fetched 2026-04-24).
 # To refresh the digest: docker pull alpine:3.21 && docker inspect --format='{{index .RepoDigests 0}}' alpine:3.21
-FROM alpine@sha256:294b683cb724975bec92580e1e685676bd4b50bda910ddb8c51d4cabeaec77e6
+FROM alpine@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 
 # Install only the dependencies needed for autonomous agent turns.
 # py3-pip is NOT installed — uv manages all Python package installation.
