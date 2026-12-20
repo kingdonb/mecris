@@ -38,9 +38,15 @@ enum Lifecycle {
     Retired,
 }
 
+/// contracts/pulse_roles.json `roles.leader.healthy_under`: the MCP leader renews its
+/// Neon lease once per 30-minute tick (2026-12-20, so Neon can scale to zero), so a
+/// beat under 35 minutes old means the home server is up. GET /health's
+/// home_server_active uses the same limit.
+pub const HOME_SERVER_FRESH_MINUTES: i64 = 35;
+
 /// contracts/pulse_roles.json `roles`.
 const ROLES: [(&str, &str, Lifecycle); 6] = [
-    ("leader", "MCP SERVER", Lifecycle::Expected { healthy_under: 2, degraded_under: 5 }),
+    ("leader", "MCP SERVER", Lifecycle::Expected { healthy_under: HOME_SERVER_FRESH_MINUTES, degraded_under: 75 }),
     ("android_client", "ANDROID CLIENT", Lifecycle::Expected { healthy_under: 90, degraded_under: 240 }),
     ("akamai_functions", "AKAMAI FUNCTIONS", Lifecycle::Expected { healthy_under: 135, degraded_under: 250 }),
     ("active_ghost", "GHOST", Lifecycle::Paused),

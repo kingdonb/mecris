@@ -122,11 +122,16 @@ async def test_lock_is_released_on_shutdown_so_a_standby_can_lead(lock_path):
 
 
 def test_jobstore_is_in_memory(lock_path):
-    from apscheduler.jobstores.memory import MemoryJobStore
-    with patch.dict("os.environ", _ENV):
-        from scheduler import MecrisScheduler
-        s = MecrisScheduler(user_id="test-user", lock_path=str(lock_path))
-    assert isinstance(s.scheduler._jobstores["default"], MemoryJobStore)
+    # Checks what the scheduler is built with, not class identity: other test
+    # modules import scheduler against fake apscheduler modules.
+    import scheduler
+    assert not hasattr(scheduler, "SQLAlchemyJobStore")
+    memory_store = MagicMock(name="MemoryJobStore")
+    with patch.dict("os.environ", _ENV), \
+         patch("scheduler.MemoryJobStore", memory_store), \
+         patch("scheduler.AsyncIOScheduler") as aio:
+        scheduler.MecrisScheduler(user_id="test-user", lock_path=str(lock_path))
+    assert aio.call_args.kwargs["jobstores"] == {"default": memory_store.return_value}
 
 
 @pytest.mark.asyncio
