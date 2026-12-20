@@ -38,7 +38,10 @@ def default_lock_path(user_id: Optional[str]) -> str:
     override = os.environ.get("MECRIS_LEADER_LOCK")
     if override:
         return override
-    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", user_id or "default")
+    # Only a real id names the lock. The scheduler is built at mcp_server import,
+    # where a mocked credentials manager can hand back a non-string.
+    name = user_id if isinstance(user_id, str) and user_id else "default"
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", name)
     return f"/tmp/mecris_leader_{safe}.lock"
 
 
