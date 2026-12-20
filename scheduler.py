@@ -28,6 +28,9 @@ LEADER_LEASE_MINUTES = 75
 LOCAL_POLL_SECONDS = 30
 # After a failed Neon lease attempt, wait this long before trying again.
 NEON_RETRY_MINUTES = 5
+# Other leader-only loops wake this long after each grid point, so their Neon
+# reads land right after the lease renewal, inside the same Neon wake.
+TICK_FOLLOW_SECONDS = 15
 
 
 def default_lock_path(user_id: Optional[str]) -> str:
@@ -455,6 +458,16 @@ class MecrisScheduler:
                     "Observability columns absent in scheduler_election — run migrate_v8_observability.py"
                 )
             self._has_obs_columns = False
+
+    def seconds_until_next_tick(self, now: datetime) -> float:
+        """Seconds until TICK_FOLLOW_SECONDS past the next grid point (one tick before any anchor)."""
+        tick = timedelta(minutes=LEADER_TICK_MINUTES)
+        anchor = getattr(self, "_tick_anchor", None)
+        if anchor is None:
+            return tick.total_seconds()
+        follow = timedelta(seconds=TICK_FOLLOW_SECONDS)
+        target = anchor + ((now - anchor - follow) // tick + 1) * tick + follow
+        return (target - now).total_seconds()
 
     async def _attempt_leadership(self):
         """Try to claim or maintain the leader role."""

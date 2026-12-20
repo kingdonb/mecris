@@ -17,6 +17,7 @@ All notable changes to Mecris are documented here.
   - Processes on one machine elect a leader with a local lock file (`/tmp/mecris_leader_<user>.lock`, or `MECRIS_LEADER_LOCK`). Standbys never touch Neon for the election.
   - The lock holder renews its Neon lease once every 30 minutes (`LEADER_TICK_MINUTES`, owner decision 2026-12-20). The lease runs 75 minutes (`LEADER_LEASE_MINUTES`); after that another machine may take over.
   - The leader's jobs run on the same 30-minute grid. The reminder check stays every 30 minutes and language sync and the Android monitor stay hourly. Walk sync, the Helix check and the archivist slow from every 15 minutes to every 30.
+  - The Claude status line ingest runs once per tick, just after the lease renewal. It was every 300 seconds, exactly Neon's suspend window, and each pass read Neon on the leader. The Neon copy of Claude usage can now be up to 30 minutes behind the local file.
   - Jobs are kept in memory instead of a Neon jobstore. A delayed message from `enqueue_message` now lives in the process that queued it and is lost if that process exits first.
   - The pulse contract's MCP SERVER limits are 35/75 minutes (were 2/5), and Spin's `GET /health` `home_server_active` uses 35 minutes (was 90 seconds). The Spin change takes effect at the next Akamai deploy. Until then the phone's MCP SERVER card reads degraded or offline between beats.
 
