@@ -145,3 +145,21 @@ async def test_leader_jobs_run_on_the_tick(lock_path):
     assert len(intervals) == 6
     for minutes in intervals:
         assert minutes % scheduler.LEADER_TICK_MINUTES == 0, intervals
+
+
+def test_seconds_until_next_tick_without_an_anchor_is_one_tick(lock_path):
+    import scheduler
+    s = _make(lock_path, "aaaa0001")
+    assert s.seconds_until_next_tick(datetime.now(timezone.utc)) == scheduler.LEADER_TICK_MINUTES * 60
+
+
+def test_seconds_until_next_tick_lands_just_after_the_lease_renewal(lock_path):
+    """Other leader-only loops wake right after the renewal, inside the same Neon wake."""
+    import scheduler
+    s = _make(lock_path, "aaaa0001")
+    t0 = datetime(2026, 12, 20, 16, 0, tzinfo=timezone.utc)
+    s._tick_anchor = t0
+    follow = scheduler.TICK_FOLLOW_SECONDS
+    assert 0 < follow < 60
+    assert s.seconds_until_next_tick(t0 + timedelta(minutes=10)) == 20 * 60 + follow
+    assert s.seconds_until_next_tick(t0 + timedelta(minutes=30, seconds=follow)) == 30 * 60
