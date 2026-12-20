@@ -163,3 +163,15 @@ def test_seconds_until_next_tick_lands_just_after_the_lease_renewal(lock_path):
     assert 0 < follow < 60
     assert s.seconds_until_next_tick(t0 + timedelta(minutes=10)) == 20 * 60 + follow
     assert s.seconds_until_next_tick(t0 + timedelta(minutes=30, seconds=follow)) == 30 * 60
+
+
+def test_a_non_string_user_id_still_builds_a_scheduler(tmp_path):
+    """mcp_server builds the scheduler at import; CI mocks credentials_manager,
+    so the user id can be a MagicMock. The lock path must not crash on it."""
+    import scheduler
+    with patch.dict("os.environ", {k: v for k, v in _ENV.items()}), \
+         patch.dict("os.environ", {"MECRIS_LEADER_LOCK": ""}), \
+         patch.object(scheduler.credentials_manager, "resolve_user_id", return_value=MagicMock()):
+        s = scheduler.MecrisScheduler()
+    assert s._local_lock.path.startswith("/tmp/mecris_leader_")
+    assert scheduler.default_lock_path(MagicMock()) == "/tmp/mecris_leader_default.lock"
