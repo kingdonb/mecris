@@ -119,6 +119,12 @@ mod tests {
     }
 
     #[test]
+    fn home_server_window_is_the_leader_healthy_limit() {
+        // GET /health's home_server_active and the MCP SERVER card agree on "fresh".
+        assert_eq!(HOME_SERVER_FRESH_MINUTES, table()["roles"]["leader"]["healthy_under"].as_i64().unwrap());
+    }
+
+    #[test]
     fn registry_limits_match_the_contract() {
         // Every listed role, probed at its limits: the Rust registry cannot drift from the table.
         let t = table();

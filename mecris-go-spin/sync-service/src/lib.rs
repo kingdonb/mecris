@@ -2263,6 +2263,17 @@ mod tests {
         }
     }
 
+    // --- 2026-12-20: the MCP leader beats every 30 min so Neon can scale to zero ---
+    #[test]
+    fn test_health_home_server_window_follows_the_pulse_contract() {
+        let src = include_str!("lib.rs");
+        let start = src.find("async fn handle_health_get(").expect("handle_health_get exists");
+        let body = &src[start..];
+        let body = &body[..body[1..].find("\nasync fn ").map(|i| i + 1).unwrap_or(body.len())];
+        assert!(!body.contains("90 seconds"), "home_server_active must not use the old 90-second window");
+        assert!(body.contains("pulse::HOME_SERVER_FRESH_MINUTES"), "home_server_active reads the contract's leader limit");
+    }
+
     // --- #346: only a cron run stamps the cloud role, so 'offline' means the cron stopped ---
     #[test]
     fn test_health_check_writes_no_cloud_heartbeat() {

@@ -37,7 +37,11 @@ For `expected` roles the status is `healthy` while `minutes_since < healthy_unde
 `degraded` while `< degraded_under`, otherwise `offline`.
 
 - `android_client`: healthy under 90 min, degraded under 240 (was 20/60 when the worker ran every 15 min).
-- `leader` 2/5 and `akamai_functions` 135/250: unchanged.
+- `leader`: healthy under 35 min, degraded under 75 (was 2/5 when the MCP server beat every 30 s).
+  Since 2026-12-20 the leader renews its Neon lease once per 30-minute tick so Neon can scale to
+  zero; 75 is also the lease, so `offline` means another machine may take over
+  (`scheduler.LEADER_TICK_MINUTES`, `LEADER_LEASE_MINUTES`).
+- `akamai_functions` 135/250: unchanged.
 - `active_ghost`: `paused`, shown once whatever its age, while the ghost is off (#359).
 - `fermyon_cloud`, `unknown_cloud`: `retired`, never shown.
 - Any other role (including the stray `unknown`): status `unknown`, shown only while under 24 h old.
