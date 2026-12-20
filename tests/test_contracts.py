@@ -108,7 +108,7 @@ class TestPulseRoles:
     def test_decided_limits(self):
         roles = self.table["roles"]
         assert (roles["android_client"]["healthy_under"], roles["android_client"]["degraded_under"]) == (90, 240)
-        assert (roles["leader"]["healthy_under"], roles["leader"]["degraded_under"]) == (2, 5)
+        assert (roles["leader"]["healthy_under"], roles["leader"]["degraded_under"]) == (35, 75)
         assert (roles["akamai_functions"]["healthy_under"], roles["akamai_functions"]["degraded_under"]) == (135, 250)
         assert roles["active_ghost"]["lifecycle"] == "paused"
         assert roles["fermyon_cloud"]["lifecycle"] == "retired"

@@ -13,8 +13,17 @@ All notable changes to Mecris are documented here.
 
 - **Budget can follow the Helix monthly grant** (#393). New `source_type` `helix_grant`, which needs `scripts/migrate_v11_helix_grant_budget.py`. The period is the wallet's own (`subscription_current_period_start`..`end`), so it rolls over by itself and is never stale. "Used" is what the balance dropped since the period started, with inflows excluded, the same number the daily allowance uses. The period is tracked against the spend target ($150) with the $100 grant as the least to spend; the status reports `monthly_floor`, `floor_remaining` and `spend_pace_per_day`, and the narrator gives the pace that reaches the target. Spending past either raises nothing: this tracks, it does not ration. Each read copies the total, remaining and period dates into the stored row when they changed, so Spin and the web dashboard, which read `remaining_budget` directly, show the live figure. `HELIX_TARGET_BALANCE` and `HELIX_TARGET_DATE` set an optional target. The narrator, CLI pulse and Pi `/status` then show the daily pace that reaches it, counting grants still to land, and say so when the pace is above `HELIX_BURN_CAP`.
 
+- **The MCP server lets Neon scale to zero.** Neon suspends a compute after 5 idle minutes. Every MCP server process, standby or not, opened a Neon connection every 30 seconds for the leader election, so the compute never slept: about 182 CU-hours, roughly $19, a month on the Launch plan. Now:
+  - Processes on one machine elect a leader with a local lock file (`/tmp/mecris_leader_<user>.lock`, or `MECRIS_LEADER_LOCK`). Standbys never touch Neon for the election.
+  - The lock holder renews its Neon lease once every 30 minutes (`LEADER_TICK_MINUTES`, owner decision 2026-12-20). The lease runs 75 minutes (`LEADER_LEASE_MINUTES`); after that another machine may take over.
+  - The leader's jobs run on the same 30-minute grid. The reminder check stays every 30 minutes and language sync and the Android monitor stay hourly. Walk sync, the Helix check and the archivist slow from every 15 minutes to every 30.
+  - The Claude status line ingest runs once per tick, just after the lease renewal. It was every 300 seconds, exactly Neon's suspend window, and each pass read Neon on the leader. The Neon copy of Claude usage can now be up to 30 minutes behind the local file.
+  - Jobs are kept in memory instead of a Neon jobstore. A delayed message from `enqueue_message` now lives in the process that queued it and is lost if that process exits first.
+  - The pulse contract's MCP SERVER limits are 35/75 minutes (were 2/5), and Spin's `GET /health` `home_server_active` uses 35 minutes (was 90 seconds). The Spin change takes effect at the next Akamai deploy. Until then the phone's MCP SERVER card reads degraded or offline between beats.
+
 ### Fixed
 
+- CI pins Spin to v4.3.1. The setup action installed the newest Spin, and 4.4.0 (2026-12-16) cuts off error-response bodies, so the Spin e2e tests failed on every branch from 2026-12-17.
 - A record-tool test had a weekly reset date written in, and began failing once that date passed.
 
 ## [0.3.0] — 2026-11-14 — Reminders only when they should

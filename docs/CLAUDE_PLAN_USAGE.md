@@ -70,23 +70,23 @@ dashboard can read it:
 
 - `get_claude_plan_status` and `get_narrator_context` use the snapshot when it is
   newer than the latest stored reading. Only the local user gets it.
-- Every five minutes the MCP server stores the snapshot in Neon as a
-  `claude_code_cli` reading, if a window has moved by a point or more since the
-  last stored reading. It stores at most one reading per 15 minutes, except that
-  a change of state (for example available to constrained) or a new week is
-  stored at once. Stored readings feed the Beeminder graph the same way manual
-  ones do.
+- Once per leader tick (30 minutes, since 2026-12-20; it was every five
+  minutes, which kept Neon from ever suspending) the MCP server stores the
+  snapshot in Neon as a `claude_code_cli` reading, if a window has moved by a
+  point or more since the last stored reading. A change of state (for example
+  available to constrained) or a new week is stored at the next tick. So the
+  Neon copy, which Spin, Android and the Beeminder graph read, can be up to 30
+  minutes behind; local readers use the file and are not. Stored readings feed
+  the Beeminder graph the same way manual ones do.
 - Only the scheduler leader stores. Every process that starts the scheduler
   (`mcp_server.py`, `mcp_stdio_server.py` and `simple_main.py`) runs the
-  five-minute check, and Claude Desktop alone starts several, but a standby
-  process skips it: while another process leads, this one never stores.
-  Leadership is checked on each run, so after a handover the new leader takes
-  over at its next check.
-- A process that finds the leader slot free (a clean shutdown frees it) is
-  usually leader by its first check and stores at once. If the slot is still
-  held by a process that died without freeing it, the slot is taken over once
-  that heartbeat is 90 seconds old (elections run every 30 seconds), and the
-  first store comes at the next five-minute check.
+  check, and Claude Desktop alone starts several, but a standby process skips
+  it: while another process leads, this one never stores. The check runs just
+  after the leader renews its Neon lease, so both land in one Neon wake.
+- Processes on one machine pick the leader with a local lock file, which the OS
+  frees when the holder exits, even after a crash. The new holder claims the
+  Neon lease at once and stores at its next tick. A leader on another machine
+  is taken over only once its lease is 75 minutes old.
 - The leader stores the snapshot in its own `HOME`. A leader on a machine with
   no `~/.claude/usage.json` stores nothing, even if another machine has one.
 - The check logs each change of outcome to the server log as
