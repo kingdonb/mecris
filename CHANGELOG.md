@@ -23,6 +23,7 @@ All notable changes to Mecris are documented here.
 
 ### Fixed
 
+- CI pins Spin to v4.3.1. The setup action installed the newest Spin, and 4.4.0 (2026-12-16) cuts off error-response bodies, so the Spin e2e tests failed on every branch from 2026-12-17.
 - A record-tool test had a weekly reset date written in, and began failing once that date passed.
 
 ## [0.3.0] — 2026-11-14 — Reminders only when they should

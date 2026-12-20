@@ -78,6 +78,12 @@ jobs:
 
       - name: Set up Spin
         uses: spinframework/actions/spin/setup@8c914cf442a9bc12924e549d435fa126b0998aac  # PR 92 SHA (Node 24 upgrade)
+        with:
+          # Pinned 2026-12-20: Spin 4.4.0 (2026-12-16) cuts off error-response
+          # bodies (IncompleteRead in the Spin e2e tests), which failed CI on every
+          # branch from 2026-12-17. 4.3.1 was the last green. Lift the pin once a
+          # newer Spin passes those tests.
+          version: "v4.3.1"
 
       - name: Install uv
         run: |
