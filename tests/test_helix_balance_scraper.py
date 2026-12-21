@@ -188,10 +188,11 @@ def neon(monkeypatch):
         # pushed_value NULL; reading the newest row made the gate oscillate).
         return state["last_pushed"]
 
-    def fake_insert(user_id, *, day, balance, delta, source, fetch_status, inflow):
+    def fake_insert(user_id, *, day, balance, delta, source, fetch_status, inflow,
+                    last_error=None):
         row = {"id": len(state["rows"]) + 1, "day": day, "balance": balance,
                "delta": delta, "source": source, "fetch_status": fetch_status,
-               "inflow": inflow, "pushed_value": None}
+               "inflow": inflow, "pushed_value": None, "last_error": last_error}
         state["rows"].append(row)
         if fetch_status == "ok":
             state["last_ok"] = {"ts": NOW, "day": day, "balance": balance,
@@ -212,7 +213,17 @@ def neon(monkeypatch):
 
     monkeypatch.setattr(scr, "_fetch_last_ok_row", fake_last_ok)
     monkeypatch.setattr(scr, "_fetch_last_pushed", fake_last_pushed)
+    def fake_failures_since_ok(user_id):
+        n = 0
+        for r in reversed(state["rows"]):
+            if r["fetch_status"] == "ok":
+                break
+            n += 1
+        return n
+
     monkeypatch.setattr(scr, "_insert_row", fake_insert)
+    monkeypatch.setattr(scr, "_count_failures_since_last_ok", fake_failures_since_ok,
+                        raising=False)
     monkeypatch.setattr(scr, "_mark_pushed", fake_mark_pushed)
     monkeypatch.setattr(scr, "_mark_requests_processed", fake_processed)
     return state
@@ -434,3 +445,80 @@ def test_spend_stands_when_only_the_newest_reading_is_unreadable(monkeypatch):
     monkeypatch.setattr(scr, "burned_since", lambda user_id, start: 12.5)
     monkeypatch.setattr(scr, "_fetch_last_ok_row", boom)
     assert scr.spent_this_period("u", {"balance": 600.0, "period_start": NOW.timestamp()}) == 12.5
+
+
+def _fake_log(monkeypatch, scr, rows):
+    """A Neon double holding ok helix_balance_log rows as (ts, day, balance), oldest first.
+    It answers the two start-of-day queries by their WHERE clause on day."""
+    class FakeCur:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def execute(self, sql, params=None):
+            day = params[1]
+            if "day < %s" in sql:
+                hits = [r for r in rows if r[1] < day][-1:]
+            else:
+                hits = [r for r in rows if r[1] == day][:1]
+            self._row = (hits[0][2],) if hits else None
+        def fetchone(self): return self._row
+
+    class FakeConn:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def cursor(self): return FakeCur()
+
+    monkeypatch.setattr(scr, "_neon_url", lambda: "postgres://fake")
+    monkeypatch.setattr(scr.psycopg2, "connect", lambda url: FakeConn())
+
+
+def test_start_of_day_is_last_reading_before_the_day(monkeypatch):
+    """Spend between yesterday's last reading and today's first counts today.
+    Live log 2026-12-09: 583.8259 at 23:43 ET, then 582.5235 at 00:21 ET. Taking
+    today's first reading as the baseline lost the $1.30 between them, so
+    burned_today read $0.77 against a real $2.07."""
+    import scripts.helix_balance_scraper as scr
+    _fake_log(monkeypatch, scr, [
+        ("2026-12-09T03:58Z", "2026-12-08", 583.8893),
+        ("2026-12-09T04:43Z", "2026-12-08", 583.8259),
+        ("2026-12-09T05:21Z", "2026-12-09", 582.5235),
+        ("2026-12-09T05:34Z", "2026-12-09", 581.7532),
+    ])
+    sod = scr._fetch_start_of_day_balance("u", "2026-12-09")
+    assert sod == 583.8259
+    assert scr.compute_scalars(581.7532, sod, None)["burned_today"] == 2.0727
+
+
+def test_start_of_day_falls_back_to_first_reading_when_no_history(monkeypatch):
+    """With no reading before today, today's first reading is the baseline."""
+    import scripts.helix_balance_scraper as scr
+    _fake_log(monkeypatch, scr, [
+        ("2026-12-09T05:21Z", "2026-12-09", 582.5235),
+        ("2026-12-09T05:34Z", "2026-12-09", 581.7532),
+    ])
+    assert scr._fetch_start_of_day_balance("u", "2026-12-09") == 582.5235
+
+
+def test_failed_fetch_row_records_the_reason(monkeypatch, neon):
+    """The failed row carries why, like the edge's rows do (row 755 had none)."""
+    monkeypatch.setattr("scripts.helix_billing.last_error",
+                        lambda: "status 401: error getting API key: not found")
+    run(monkeypatch, neon, [None])
+    assert neon["rows"][0]["last_error"] == "status 401: error getting API key: not found"
+
+
+def test_consecutive_failures_count_the_log_not_the_process(monkeypatch, neon):
+    """2026-12-09: three failed rows (edge and earlier processes) then a fresh
+    process failed and reported consecutive_failures 1, so the dark alert never
+    fired. The count is the failed rows since the newest ok row, from the log."""
+    for _ in range(3):
+        neon["rows"].append({"id": len(neon["rows"]) + 1, "fetch_status": "failed",
+                             "balance": None})
+    alerts = []
+
+    async def fake_alert(user_id, count):
+        alerts.append(count)
+
+    monkeypatch.setattr(scr, "_alert_balance_dark", fake_alert)
+    result, _ = run(monkeypatch, neon, [None])
+    assert result["consecutive_failures"] == 4
+    assert alerts == [4]

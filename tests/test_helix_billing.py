@@ -142,3 +142,23 @@ def test_headers_bearer_cloudflare_safe():
     assert kwargs["headers"]["Accept"] == "application/json"
     assert kwargs["params"] == {"org_id": "mecris"}
     assert kwargs["timeout"] == 5
+
+
+def test_last_error_keeps_why_the_fetch_failed():
+    """2026-12-09: Helix wiped API keys. The edge logged '401: error getting API key:
+    not found'; the laptop logged a failed row with no reason. Keep the reason."""
+    resp = FakeResponse(401)
+    resp.text = "error getting API key: not found\n"
+    with mock.patch.object(helix_billing, "requests", _fake_http(resp)):
+        assert helix_billing.get_wallet(force=True) is None
+    assert helix_billing.last_error() == "status 401: error getting API key: not found"
+
+
+def test_last_error_names_network_failures_and_clears_on_success():
+    with mock.patch.object(helix_billing, "requests",
+                           _fake_http(side_effect=ConnectionError("boom"))):
+        helix_billing.get_wallet(force=True)
+    assert helix_billing.last_error() == "ConnectionError: boom"
+    with mock.patch.object(helix_billing, "requests", _fake_http()):
+        assert helix_billing.get_wallet(force=True) is not None
+    assert helix_billing.last_error() is None
