@@ -199,7 +199,7 @@ class TestGetSystemHealth:
     def test_all_inactive_returns_degraded(self):
         ts = datetime.datetime(2026, 4, 15, 8, 0, 0, tzinfo=datetime.timezone.utc)
         rows = [
-            ("leader", "pid-111", ts, 10.0),
+            ("leader", "pid-111", ts, 80.0),
             ("android_client", "pid-222", ts, 300.0),
         ]
         mock_conn, _ = _make_conn_mock(rows, obs_cols_present=False)

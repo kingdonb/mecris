@@ -1597,7 +1597,8 @@ async def _store_claude_reading(target_user_id: str, reading: Dict[str, Any]) ->
 # The status line writes ~/.claude/usage.json on every Claude Code response.
 # Readers get it straight from the file; this copies it into Neon (for Spin,
 # Android and the Beeminder graph) when it has changed enough to be worth a row.
-CLAUDE_SNAPSHOT_INGEST_SECONDS = 300
+# It runs once per leader tick, just after the lease renewal (2026-12-20): every
+# 300 s, as before, Neon's 5-minute suspend never came.
 
 
 async def _ingest_local_claude_reading() -> Dict[str, Any]:
@@ -1643,7 +1644,7 @@ async def _claude_snapshot_ingest_loop() -> None:
         if outcome != last:
             logger.info(f"Claude snapshot ingest: {outcome}")
             last = outcome
-        await asyncio.sleep(CLAUDE_SNAPSHOT_INGEST_SECONDS)
+        await asyncio.sleep(scheduler.seconds_until_next_tick(datetime.now(timezone.utc)))
 
 
 def start_claude_snapshot_ingest() -> "asyncio.Task":

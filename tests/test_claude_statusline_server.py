@@ -297,7 +297,7 @@ class TestTheLeaderIngests:
 
     async def test_the_loop_logs_each_change_of_outcome(self, server, monkeypatch, caplog):
         mcp_server, _ = server
-        monkeypatch.setattr(mcp_server, "CLAUDE_SNAPSHOT_INGEST_SECONDS", 0)
+        monkeypatch.setattr(mcp_server.scheduler, "seconds_until_next_tick", lambda now: 0)
         standby = {"recorded": False, "reason": "not the scheduler leader"}
         ingest = AsyncMock(side_effect=[
             standby, standby, standby,
@@ -314,6 +314,24 @@ class TestTheLeaderIngests:
         assert "not the scheduler leader" in lines[0]
         assert "stored" in lines[1]
         assert "nothing new" in lines[2]
+
+    async def test_the_loop_waits_for_the_leader_tick_not_five_minutes(self, server, monkeypatch):
+        """Each pass reads Neon on the leader; every 300 s kept Neon from ever suspending."""
+        mcp_server, _ = server
+        assert not hasattr(mcp_server, "CLAUDE_SNAPSHOT_INGEST_SECONDS")
+        monkeypatch.setattr(mcp_server.scheduler, "seconds_until_next_tick", lambda now: 1234.0)
+        monkeypatch.setattr(mcp_server, "_ingest_local_claude_reading",
+                            AsyncMock(return_value={"recorded": False, "reason": "nothing new"}))
+        slept = []
+
+        async def fake_sleep(seconds):
+            slept.append(seconds)
+            raise asyncio.CancelledError()
+
+        monkeypatch.setattr(mcp_server.asyncio, "sleep", fake_sleep)
+        with pytest.raises(asyncio.CancelledError):
+            await mcp_server._claude_snapshot_ingest_loop()
+        assert slept == [1234.0]
 
 
 class TestIdempotentRecord:

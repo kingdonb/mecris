@@ -475,7 +475,8 @@ async fn handle_health_get(req: Request) -> anyhow::Result<Response<String>> {
     // AKAMAI FUNCTIONS card means the cron stopped, not that nobody opened a dashboard.
     #[derive(Serialize)] struct HealthResp { status: String, home_server_active: bool, leader_pid: String, last_seen: String }
     let mut active = false; let mut pid = "none".to_string(); let mut last = "never".to_string();
-    let rs = conn.query("SELECT (heartbeat > CURRENT_TIMESTAMP - INTERVAL '90 seconds') as is_fresh, heartbeat::TEXT, process_id FROM scheduler_election WHERE user_id = $1 AND role = 'leader'", &[ParameterValue::Str(uid)]).await?.collect().await?;
+    let fresh_sql = format!("SELECT (heartbeat > CURRENT_TIMESTAMP - INTERVAL '{} minutes') as is_fresh, heartbeat::TEXT, process_id FROM scheduler_election WHERE user_id = $1 AND role = 'leader'", pulse::HOME_SERVER_FRESH_MINUTES);
+    let rs = conn.query(fresh_sql, &[ParameterValue::Str(uid)]).await?.collect().await?;
     if !rs.is_empty() { active = match &rs[0][0] { DbValue::Boolean(b) => *b, _ => false }; last = match &rs[0][1] { DbValue::Str(s) => s.clone(), _ => "unknown".to_string() }; pid = match &rs[0][2] { DbValue::Str(s) => s.clone(), _ => "unknown".to_string() }; }
     json_response(200, &HealthResp { status: "ok".to_string(), home_server_active: active, leader_pid: pid, last_seen: last })
 }
@@ -2296,6 +2297,17 @@ mod tests {
         for full_only in ["claude_plan", "modalities", "system_pulse"] {
             assert_eq!(got[full_only], serde_json::Value::Null, "{full_only} stays full-only");
         }
+    }
+
+    // --- 2026-12-20: the MCP leader beats every 30 min so Neon can scale to zero ---
+    #[test]
+    fn test_health_home_server_window_follows_the_pulse_contract() {
+        let src = include_str!("lib.rs");
+        let start = src.find("async fn handle_health_get(").expect("handle_health_get exists");
+        let body = &src[start..];
+        let body = &body[..body[1..].find("\nasync fn ").map(|i| i + 1).unwrap_or(body.len())];
+        assert!(!body.contains("90 seconds"), "home_server_active must not use the old 90-second window");
+        assert!(body.contains("pulse::HOME_SERVER_FRESH_MINUTES"), "home_server_active reads the contract's leader limit");
     }
 
     // --- #346: only a cron run stamps the cloud role, so 'offline' means the cron stopped ---

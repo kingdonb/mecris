@@ -1,16 +1,97 @@
+import fcntl
 import logging
 import asyncio
 import os
+import re
 import uuid
 import psycopg2
 from datetime import datetime, timedelta, timezone
 from typing import Dict, Any, Optional, Callable, Coroutine
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.date import DateTrigger
-from apscheduler.jobstores.sqlalchemy import SQLAlchemyJobStore
 from apscheduler.jobstores.memory import MemoryJobStore
 
 logger = logging.getLogger("mecris.scheduler")
+
+# Neon suspends a compute after 5 idle minutes and bills every minute it is awake.
+# Until 2026-12-20 every MCP server process opened a Neon connection every 30 s for
+# the leader election, so the compute never slept: ~182 CU-hours, ~$19 a month on
+# the Launch plan. The owner chose a 30-minute tick (2026-12-20): the leader renews
+# its lease and runs its periodic jobs on one shared beat, so Neon wakes once per
+# tick. Processes on the same machine elect a leader with a local lock file and
+# never touch Neon for it.
+LEADER_TICK_MINUTES = 30
+# Another machine may take the lead once the lease is this old. It equals the pulse
+# contract's leader degraded_under (contracts/pulse_roles.json): offline means up for grabs.
+LEADER_LEASE_MINUTES = 75
+# How often a process checks the local lock. Free: it never leaves this machine.
+LOCAL_POLL_SECONDS = 30
+# After a failed Neon lease attempt, wait this long before trying again.
+NEON_RETRY_MINUTES = 5
+# Other leader-only loops wake this long after each grid point, so their Neon
+# reads land right after the lease renewal, inside the same Neon wake.
+TICK_FOLLOW_SECONDS = 15
+
+
+def default_lock_path(user_id: Optional[str]) -> str:
+    """One leader lock per user on this machine (MECRIS_LEADER_LOCK overrides)."""
+    override = os.environ.get("MECRIS_LEADER_LOCK")
+    if override:
+        return override
+    # Only a real id names the lock. The scheduler is built at mcp_server import,
+    # where a mocked credentials manager can hand back a non-string.
+    name = user_id if isinstance(user_id, str) and user_id else "default"
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", name)
+    return f"/tmp/mecris_leader_{safe}.lock"
+
+
+class LocalLeaderLock:
+    """An exclusive flock that elects one leader among processes on this machine.
+
+    The OS releases the lock when the holder exits or crashes, so there is no
+    heartbeat. The holder writes its process id into the file so standbys can
+    name the leader without asking Neon.
+    """
+
+    def __init__(self, path: str):
+        self.path = path
+        self._fd: Optional[int] = None
+
+    @property
+    def held(self) -> bool:
+        return self._fd is not None
+
+    def try_acquire(self, process_id: str) -> bool:
+        if self._fd is not None:
+            return True
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            return False
+        os.ftruncate(fd, 0)
+        os.write(fd, process_id.encode())
+        os.fsync(fd)
+        self._fd = fd
+        return True
+
+    def holder(self) -> Optional[str]:
+        try:
+            with open(self.path) as f:
+                return f.read().strip() or None
+        except OSError:
+            return None
+
+    def release(self) -> None:
+        if self._fd is None:
+            return
+        try:
+            os.ftruncate(self._fd, 0)
+            fcntl.flock(self._fd, fcntl.LOCK_UN)
+        finally:
+            os.close(self._fd)
+            self._fd = None
 
 # We need a separate task function that doesn't capture the Scheduler instance
 # so it can be serialized by SQLAlchemyJobStore
@@ -52,8 +133,8 @@ async def _global_language_sync_job(user_id: str):
 
 async def _global_helix_balance_job(user_id: str):
     """
-    Leader-only Helix wallet odometer (task 588, lever C4). Runs on a 15-minute
-    interval with two triggers:
+    Leader-only Helix wallet odometer (task 588, lever C4). Runs every
+    LEADER_TICK_MINUTES (15 until 2026-12-20) with two triggers:
       - the Android hook: app POST /helix-balance/request -> helix_balance_requests
         row pending -> sync NOW (the walk-sync pattern);
       - the hourly cadence (R1, same family as reviewstack sync): skipped while
@@ -173,7 +254,7 @@ async def _global_walk_sync_job(user_id: str):
 
 async def _global_archivist_job(user_id: str):
     """
-    Background job that fires a ghost archivist pulse every 15 minutes.
+    Background job that fires a ghost archivist pulse every LEADER_TICK_MINUTES.
     Yields silently when a human session is active.
     """
     try:
@@ -234,38 +315,19 @@ async def _global_cooperative_monitor_job(user_id: str):
 from services.credentials_manager import credentials_manager
 
 class MecrisScheduler:
-    def __init__(self, trigger_reminder_func: Optional[Callable] = None, user_id: str = None):
+    def __init__(self, trigger_reminder_func: Optional[Callable] = None, user_id: str = None,
+                 lock_path: Optional[str] = None):
         self.neon_url = os.getenv("NEON_DB_URL")
         self.user_id = user_id or credentials_manager.resolve_user_id()
         
-        # Configure jobstore
-        if self.neon_url:
-            # Pin psycopg2 — the driver this project ships. SQLAlchemy >= 2.1
-            # resolves plain postgresql:// to the psycopg (v3) dialect first,
-            # which is not a dependency; that crashed import-time scheduler
-            # construction in CI (ModuleNotFoundError 'psycopg' at pytest
-            # collection, via mcp_server's module-level MecrisScheduler()).
-            # An explicit +dialect in the URL is respected.
-            scheme, _, rest = self.neon_url.partition("://")
-            if "+psycopg" in scheme:
-                db_url = self.neon_url
-            else:
-                db_url = f"postgresql+psycopg2://{rest}"
-            try:
-                jobstores = {'default': SQLAlchemyJobStore(url=db_url)}
-            except Exception as e:
-                # mcp_server constructs the scheduler at import; an exotic URL
-                # (unsupported dialect) must not take down every consumer of
-                # the module. Degrade loudly: jobs won't survive restarts.
-                logger.warning(
-                    f"MecrisScheduler: persistent jobstore unavailable ({e}); "
-                    "falling back to MemoryJobStore — jobs will NOT survive restarts."
-                )
-                jobstores = {'default': MemoryJobStore()}
-        else:
-            logger.error("MecrisScheduler: NEON_DB_URL not found. Scheduler will not persist jobs.")
+        if not self.neon_url:
+            logger.error("MecrisScheduler: NEON_DB_URL not found.")
             raise EnvironmentError("NEON_DB_URL must be set for persistent scheduler operation.")
-            
+
+        # Jobs live in memory: the leader registers them when elected, and a Neon
+        # jobstore made every process poll Neon whenever a job came due.
+        jobstores = {'default': MemoryJobStore()}
+
         job_defaults = {
             'misfire_grace_time': 3600
         }
@@ -284,6 +346,10 @@ class MecrisScheduler:
         self.last_error: Optional[str] = None
         # Process id named in the leader row at the last election pass (#346).
         self.leader_process_id: Optional[str] = None
+        self._local_lock = LocalLeaderLock(lock_path or default_lock_path(self.user_id))
+        # The tick grid: Neon lease renewals and leader jobs fire at anchor + k * tick.
+        self._tick_anchor: Optional[datetime] = None
+        self._next_neon_at: Optional[datetime] = None
 
     @property
     def role_state(self) -> str:
@@ -333,16 +399,38 @@ class MecrisScheduler:
             raise EnvironmentError("NEON_DB_URL must be set. SQLite fallback is no longer supported.")
 
     async def _election_loop(self):
-        """Continuous leader election and heartbeat."""
+        """Local lock every LOCAL_POLL_SECONDS; Neon lease once per tick, holder only."""
         while self.running:
             try:
-                await self._attempt_leadership()
-                await asyncio.sleep(30)
+                await self._election_step(datetime.now(timezone.utc))
+                await asyncio.sleep(LOCAL_POLL_SECONDS)
             except asyncio.CancelledError:
                 break
             except Exception as e:
                 logger.error(f"Election error: {e}")
-                await asyncio.sleep(5)
+                await asyncio.sleep(LOCAL_POLL_SECONDS)
+
+    async def _election_step(self, now: datetime) -> None:
+        """One election pass. Only the local lock holder talks to Neon, once per tick."""
+        if not self._local_lock.try_acquire(self.process_id):
+            # Another process on this machine leads; it owns the Neon lease.
+            if self.is_leader:
+                self.is_leader = False
+                self._stop_leader_jobs()
+            self._mark_standby(self._local_lock.holder())
+            return
+        if self._next_neon_at is not None and now < self._next_neon_at:
+            return
+        if self._tick_anchor is None:
+            self._tick_anchor = now
+        try:
+            await self._attempt_leadership()
+        except Exception as e:
+            logger.error(f"Neon lease attempt failed: {e}")
+            self._next_neon_at = now + timedelta(minutes=NEON_RETRY_MINUTES)
+            return
+        tick = timedelta(minutes=LEADER_TICK_MINUTES)
+        self._next_neon_at = self._tick_anchor + ((now - self._tick_anchor) // tick + 1) * tick
 
     def _write_obs_status(self, cur, last_status: str, intent: str, error: str = None) -> None:
         """Write last_status, intent, and optionally last_error to scheduler_election.
@@ -374,13 +462,23 @@ class MecrisScheduler:
                 )
             self._has_obs_columns = False
 
+    def seconds_until_next_tick(self, now: datetime) -> float:
+        """Seconds until TICK_FOLLOW_SECONDS past the next grid point (one tick before any anchor)."""
+        tick = timedelta(minutes=LEADER_TICK_MINUTES)
+        anchor = getattr(self, "_tick_anchor", None)
+        if anchor is None:
+            return tick.total_seconds()
+        follow = timedelta(seconds=TICK_FOLLOW_SECONDS)
+        target = anchor + ((now - anchor - follow) // tick + 1) * tick + follow
+        return (target - now).total_seconds()
+
     async def _attempt_leadership(self):
         """Try to claim or maintain the leader role."""
         if not self.user_id:
             return
 
         now = datetime.now(timezone.utc)
-        timeout = now - timedelta(seconds=90)
+        timeout = now - timedelta(minutes=LEADER_LEASE_MINUTES)
         
         if self.neon_url:
             try:
@@ -435,6 +533,8 @@ class MecrisScheduler:
         if is_human_present(SYSTEM_LOCK_PATH):
             logger.info("Human presence detected. Proceeding with autonomous registration (observant mode).")
         
+        # Every job fires on the tick grid, so Neon wakes once per tick.
+        tick_start = getattr(self, "_tick_anchor", None)
         for attempt in range(5):
             try:
                 # IDs are scoped by user_id
@@ -448,8 +548,9 @@ class MecrisScheduler:
                 if not self.scheduler.get_job(reminder_job_id):
                     self.scheduler.add_job(
                         _global_reminder_job, 
-                        'interval', 
-                        minutes=30, 
+                        'interval',
+                        minutes=LEADER_TICK_MINUTES,
+                        start_date=tick_start,
                         id=reminder_job_id,
                         args=['trigger_reminder_check', self.user_id],
                         replace_existing=True
@@ -459,7 +560,8 @@ class MecrisScheduler:
                     self.scheduler.add_job(
                         _global_language_sync_job,
                         'interval',
-                        minutes=60, # Regular interval instead of self-rescheduling
+                        minutes=2 * LEADER_TICK_MINUTES,
+                        start_date=tick_start,
                         id=lang_sync_job_id,
                         args=[self.user_id],
                         replace_existing=True
@@ -469,7 +571,8 @@ class MecrisScheduler:
                     self.scheduler.add_job(
                         _global_walk_sync_job,
                         'interval',
-                        minutes=15,
+                        minutes=LEADER_TICK_MINUTES,
+                        start_date=tick_start,
                         id=walk_sync_job_id,
                         args=[self.user_id],
                         replace_existing=True
@@ -479,7 +582,8 @@ class MecrisScheduler:
                     self.scheduler.add_job(
                         _global_helix_balance_job,
                         'interval',
-                        minutes=15,
+                        minutes=LEADER_TICK_MINUTES,
+                        start_date=tick_start,
                         id=helix_balance_job_id,
                         args=[self.user_id],
                         replace_existing=True
@@ -489,7 +593,8 @@ class MecrisScheduler:
                     self.scheduler.add_job(
                         _global_cooperative_monitor_job,
                         'interval',
-                        minutes=60,
+                        minutes=2 * LEADER_TICK_MINUTES,
+                        start_date=tick_start,
                         id=monitor_job_id,
                         args=[self.user_id],
                         replace_existing=True
@@ -499,7 +604,8 @@ class MecrisScheduler:
                     self.scheduler.add_job(
                         _global_archivist_job,
                         'interval',
-                        minutes=15,
+                        minutes=LEADER_TICK_MINUTES,
+                        start_date=tick_start,
                         id=archivist_job_id,
                         args=[self.user_id],
                         replace_existing=True
@@ -585,6 +691,12 @@ class MecrisScheduler:
         except:
             return []
 
+    def shutdown_lock_only(self):
+        """Release the local leader lock without touching Neon or APScheduler."""
+        lock = getattr(self, "_local_lock", None)
+        if lock is not None:
+            lock.release()
+
     def shutdown(self):
         self.running = False
         if self._election_task:
@@ -597,6 +709,7 @@ class MecrisScheduler:
                             cur.execute("UPDATE scheduler_election SET process_id = NULL WHERE user_id = %s AND process_id = %s", (self.user_id, self.process_id))
                 except: pass
         
+        self.shutdown_lock_only()
         if self.scheduler.running:
             self.scheduler.shutdown()
         logger.info(f"Mecris Coordination Engine shut down (PID: {self.process_id}).")
