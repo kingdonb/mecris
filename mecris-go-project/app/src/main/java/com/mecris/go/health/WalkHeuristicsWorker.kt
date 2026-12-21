@@ -12,6 +12,7 @@ import com.mecris.go.sync.HeartbeatRequestDto
 import com.mecris.go.sync.SyncServiceApi
 import com.mecris.go.sync.WalkDataSummaryDto
 import java.time.Instant
+import java.time.LocalDateTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.TimeUnit
@@ -23,7 +24,8 @@ class WalkHeuristicsWorker @JvmOverloads constructor(
     workerParams: WorkerParameters,
     private val injectedAuth: PocketIdAuthRepository? = null,
     private val injectedSyncApi: SyncServiceApi? = null,
-    private val etHourOverride: Int? = null
+    private val etHourOverride: Int? = null,
+    private val localNowOverride: LocalDateTime? = null
 ) : CoroutineWorker(appContext, workerParams) {
 
     private val pocketIdAuth = injectedAuth ?: PocketIdAuthRepository.getInstance(applicationContext)
