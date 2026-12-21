@@ -34,4 +34,12 @@ object WorkerPolicy {
      */
     fun shouldRequestHelixBalance(lastRequestMs: Long, nowMs: Long, hour: Int): Boolean =
         !isQuietHours(hour) && (nowMs - lastRequestMs) >= HELIX_REQUEST_INTERVAL_MS
+
+    /**
+     * The step count that today's reading is compared with: the last uploaded count
+     * when it was uploaded today, else 0. Health Connect counts restart at midnight,
+     * so yesterday's count says nothing about today (an unset day is not today).
+     */
+    fun stepBaseline(lastStepDay: String?, today: String, lastStepCount: Long): Long =
+        if (lastStepDay == today) lastStepCount else 0L
 }
