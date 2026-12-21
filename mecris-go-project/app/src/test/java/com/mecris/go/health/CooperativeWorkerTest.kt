@@ -22,6 +22,8 @@ import org.junit.Before
 import org.junit.Test
 import java.io.File
 import java.time.Instant
+import java.time.LocalDateTime
+import java.time.ZoneId
 
 class CooperativeWorkerTest {
     private val context = mockk<Context>(relaxed = true)
@@ -51,6 +53,13 @@ class CooperativeWorkerTest {
         every { sharedPrefs.getLong("last_cloud_sync_trigger", 0L) } returns 0L
         // Battery diet (task 000622): helix doorbell throttle state
         every { sharedPrefs.getLong("last_helix_request", 0L) } returns 0L
+
+        // Nag cooldown state: nothing sent yet, no LATER/START
+        every { sharedPrefs.getLong("last_arabic_nag_timestamp", 0L) } returns 0L
+        every { sharedPrefs.getLong("last_walk_nag_timestamp", 0L) } returns 0L
+        every { sharedPrefs.getLong("last_greek_nag_timestamp", 0L) } returns 0L
+        every { sharedPrefs.getLong("global_last_nag_timestamp", 0L) } returns 0L
+        every { sharedPrefs.getLong(WalkSuppression.PREF_KEY, 0L) } returns 0L
 
         // Debt evaluation is aggregate-status-only now; default to all-clear so no
         // nag work is enqueued unless a test explicitly puts a goal in debt.
@@ -192,26 +201,74 @@ class CooperativeWorkerTest {
         coVerify(exactly = 0) { syncApi.getLanguages(any()) }
         }
 
-        @Test
-        fun `goal debt detected from aggregate components enqueues nag work`() = runBlocking {
+    // Runs one midday-or-later pass and returns how many delayed nags it enqueued.
+    private fun nagsEnqueued(at: LocalDateTime, arabic: Boolean, walk: Boolean, greek: Boolean): Int = runBlocking {
         mockkObject(WorkManager.Companion)
         val workManager = mockk<WorkManager>(relaxed = true)
         every { WorkManager.getInstance(any()) } returns workManager
+        var enqueued = 0
+        every {
+            workManager.enqueueUniqueWork(eq("DelayedNagWork"), any(), any<OneTimeWorkRequest>())
+        } answers { enqueued++; mockk(relaxed = true) }
 
         coEvery { syncApi.sendHeartbeat(any(), any()) } returns retrofit2.Response.success(
             HeartbeatResponseDto("ok", mcp_server_active = true)
         )
         coEvery { syncApi.getAggregateStatus(any()) } returns retrofit2.Response.success(
-            aggregateStatus(arabic = false, walk = true, greek = true)
+            aggregateStatus(arabic = arabic, walk = walk, greek = greek)
         )
+        WalkHeuristicsWorker(
+            context, workerParams, pocketIdAuth, syncApi,
+            etHourOverride = at.hour, localNowOverride = at
+        ).doWork()
+        enqueued
+    }
 
-        val worker = WalkHeuristicsWorker(context, workerParams, pocketIdAuth, syncApi, etHourOverride = 12)
+    private val noon = LocalDateTime.of(2026, 12, 21, 12, 0)
 
-        worker.doWork()
+    private fun lastNag(at: LocalDateTime, vararg keys: String) {
+        val ms = at.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
+        keys.forEach { every { sharedPrefs.getLong(it, 0L) } returns ms }
+    }
 
-        verify(exactly = 1) {
-            workManager.enqueueUniqueWork(eq("DelayedNagWork"), any(), any<OneTimeWorkRequest>())
+        @Test
+        fun `goal debt detected from aggregate components enqueues nag work`() {
+        assertEquals(1, nagsEnqueued(noon, arabic = false, walk = true, greek = true))
         }
+
+    // --- Neon compute: a delayed nag re-reads aggregate-status 5-35 minutes later, which
+    // wakes the database again. Don't schedule one the cooldown is sure to drop. ---
+
+        @Test
+        fun `no nag is scheduled while the cooldown outlasts the delay`() {
+        lastNag(noon.minusHours(1), "global_last_nag_timestamp", "last_arabic_nag_timestamp")
+        assertEquals(0, nagsEnqueued(noon, arabic = false, walk = false, greek = false))
+        }
+
+        @Test
+        fun `a cooldown that ends before the nag runs still schedules it`() {
+        // Ends at 12:04; the shortest delay is 5 minutes.
+        lastNag(noon.minusHours(4).plusMinutes(4), "global_last_nag_timestamp", "last_arabic_nag_timestamp")
+        assertEquals(1, nagsEnqueued(noon, arabic = false, walk = true, greek = true))
+        }
+
+        @Test
+        fun `no nag is scheduled for Greek debt alone before its evening window`() {
+        assertEquals(0, nagsEnqueued(noon, arabic = true, walk = true, greek = false))
+        }
+
+        @Test
+        fun `a walk in cooldown still schedules when the Greek fallback could fire`() {
+        val evening = noon.withHour(18)
+        lastNag(evening.minusHours(2), "global_last_nag_timestamp", "last_walk_nag_timestamp")
+        assertEquals(1, nagsEnqueued(evening, arabic = true, walk = false, greek = false))
+        }
+
+        @Test
+        fun `a walk put off with LATER schedules nothing when Greek cannot fire`() {
+        val until = noon.plusHours(3).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
+        every { sharedPrefs.getLong(WalkSuppression.PREF_KEY, 0L) } returns until
+        assertEquals(0, nagsEnqueued(noon, arabic = true, walk = false, greek = true))
         }
 
 }
