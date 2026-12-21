@@ -141,8 +141,16 @@ class WalkHeuristicsWorker @JvmOverloads constructor(
                         )
                     } ?: emptyList()
 
-                    if (debtGoals.isNotEmpty()) {
-                        val fuzzMinutes = (5..35).random().toLong()
+                    val fuzzMinutes = (5..35).random().toLong()
+                    val nagAt = (localNowOverride ?: LocalDateTime.now()).plusMinutes(fuzzMinutes)
+                    val couldFire = components != null && DelayedNagWorker.couldFireAt(
+                        components.arabic, components.walk, components.greek, nagAt,
+                        prefs.getLong(WalkSuppression.PREF_KEY, 0L)
+                    ) { key -> prefs.getLong(key, 0L) }
+
+                    if (debtGoals.isNotEmpty() && !couldFire) {
+                        Log.i("WalkHeuristicsWorker", "Goal debt detected (${debtGoals.joinToString("+")}), but no nag could fire yet. Not scheduling.")
+                    } else if (debtGoals.isNotEmpty()) {
                         Log.i("WalkHeuristicsWorker", "Goal debt detected (${debtGoals.joinToString("+")}). Scheduling fuzzy nag in $fuzzMinutes mins.")
 
                         val delayedRequest = OneTimeWorkRequestBuilder<DelayedNagWorker>()

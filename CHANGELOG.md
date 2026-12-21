@@ -21,6 +21,8 @@ All notable changes to Mecris are documented here.
   - Jobs are kept in memory instead of a Neon jobstore. A delayed message from `enqueue_message` now lives in the process that queued it and is lost if that process exits first.
   - The pulse contract's MCP SERVER limits are 35/75 minutes (were 2/5), and Spin's `GET /health` `home_server_active` uses 35 minutes (was 90 seconds). The Spin change takes effect at the next Akamai deploy. Until then the phone's MCP SERVER card reads degraded or offline between beats.
 
+- **The phone schedules a nag only when one could fire.** Every hourly check with a goal in debt queued a delayed nag 5 to 35 minutes later, and that worker read `aggregate-status` again before looking at its own cooldown. Neon suspends after 5 idle minutes, so this could wake the database a second time each hour for a nag the 4-hour cooldown (90 minutes for Greek) was going to drop. The hourly check now applies the hour windows, the cooldowns and LATER/START first, all from the phone's own storage. When a nag may fire, and what it says, is unchanged. One difference: if a goal is cleared inside that 5-to-35-minute gap and that makes another goal's nag possible, the nag waits for the next hourly check.
+
 ### Fixed
 
 - CI pins Spin to v4.3.1. The setup action installed the newest Spin, and 4.4.0 (2026-12-16) cuts off error-response bodies, so the Spin e2e tests failed on every branch from 2026-12-17.

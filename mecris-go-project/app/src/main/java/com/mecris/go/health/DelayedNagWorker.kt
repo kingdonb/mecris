@@ -15,7 +15,9 @@ import com.mecris.go.sync.WeatherHeuristicResponseDto
 import com.mecris.go.profile.ProfilePreferencesManager
 import com.mecris.go.ai.SovereignBrain
 import java.time.Instant
+import java.time.LocalDateTime
 import java.time.OffsetDateTime
+import java.time.ZoneId
 
 class DelayedNagWorker @JvmOverloads constructor(
     appContext: Context,
@@ -368,6 +370,31 @@ class DelayedNagWorker @JvmOverloads constructor(
             }
 
             return null
+        }
+
+        /**
+         * Could a nag run at [at] fire, given today's debts and the local cooldowns?
+         * The delayed worker re-reads aggregate-status, and each read can wake Neon
+         * for 5 minutes or more, so WalkHeuristicsWorker asks this before scheduling
+         * one. A walk counts as possible when its Greek fallback is. A goal cleared
+         * between now and [at] is picked up by the next hourly check. Pure function.
+         */
+        fun couldFireAt(
+            arabicDone: Boolean,
+            walkDone: Boolean,
+            greekDone: Boolean,
+            at: LocalDateTime,
+            walkSuppressedUntilMs: Long,
+            lastNagMs: (String) -> Long
+        ): Boolean {
+            val intent = evaluateNagIntent(arabicDone, walkDone, greekDone, at.hour, at.minute) ?: return false
+            val atMs = at.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
+            fun cleared(i: NagIntent) =
+                maxOf(lastNagMs(i.prefKey), lastNagMs(PREF_GLOBAL_LAST_NAG)) < atMs - i.cooldownMs
+
+            val suppressed = intent.goal == GOAL_WALK && WalkSuppression.isSuppressed(walkSuppressedUntilMs, atMs)
+            if (!suppressed && cleared(intent)) return true
+            return intent.toGreekFallback()?.let { cleared(it) } ?: false
         }
 
         /**
