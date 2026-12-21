@@ -25,7 +25,8 @@ class WalkHeuristicsWorker @JvmOverloads constructor(
     private val injectedAuth: PocketIdAuthRepository? = null,
     private val injectedSyncApi: SyncServiceApi? = null,
     private val etHourOverride: Int? = null,
-    private val localNowOverride: LocalDateTime? = null
+    private val localNowOverride: LocalDateTime? = null,
+    private val injectedHealthManager: HealthConnectManager? = null
 ) : CoroutineWorker(appContext, workerParams) {
 
     private val pocketIdAuth = injectedAuth ?: PocketIdAuthRepository.getInstance(applicationContext)
@@ -173,7 +174,7 @@ class WalkHeuristicsWorker @JvmOverloads constructor(
             }
         }
 
-        val healthManager = HealthConnectManager(applicationContext)
+        val healthManager = injectedHealthManager ?: HealthConnectManager(applicationContext)
         phases.add("health")
         
         if (!healthManager.hasForegroundPermissions() || !healthManager.hasBackgroundPermission()) {

@@ -12,7 +12,9 @@ import com.mecris.go.sync.AggregateComponentsDto
 import com.mecris.go.sync.AggregateStatusResponseDto
 import com.mecris.go.sync.HeartbeatResponseDto
 import com.mecris.go.sync.HelixBalanceRequestDto
+import com.mecris.go.sync.SyncResponse
 import com.mecris.go.sync.SyncServiceApi
+import com.mecris.go.sync.WalkDataSummaryDto
 import com.google.gson.Gson
 import io.mockk.*
 import kotlinx.coroutines.runBlocking
@@ -24,6 +26,7 @@ import java.io.File
 import java.time.Instant
 import java.time.LocalDateTime
 import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 
 class CooperativeWorkerTest {
     private val context = mockk<Context>(relaxed = true)
@@ -50,6 +53,7 @@ class CooperativeWorkerTest {
         every { prefsEditor.clear() } returns prefsEditor
         every { sharedPrefs.getString("last_synced_day", "") } returns ""
         every { sharedPrefs.getLong("last_step_count", 0L) } returns 0L
+        every { sharedPrefs.getString("last_step_day", "") } returns ""
         every { sharedPrefs.getLong("last_cloud_sync_trigger", 0L) } returns 0L
         // Battery diet (task 000622): helix doorbell throttle state
         every { sharedPrefs.getLong("last_helix_request", 0L) } returns 0L
@@ -269,6 +273,67 @@ class CooperativeWorkerTest {
         val until = noon.plusHours(3).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
         every { sharedPrefs.getLong(WalkSuppression.PREF_KEY, 0L) } returns until
         assertEquals(0, nagsEnqueued(noon, arabic = true, walk = false, greek = true))
+        }
+
+    // --- Stale step count: the +500 "significant increase" test compared today's steps
+    // with the last count uploaded on ANY day. After a 5,480-step day, the next day's
+    // steps went unreported until a walk was inferred (seen live 2026-12-21: 925 steps). ---
+
+    private val todayEt: String = DateTimeFormatter.ISO_LOCAL_DATE
+        .withZone(ZoneId.of(WorkerPolicy.WORKER_TIMEZONE)).format(Instant.now())
+
+    // Runs one quiet-hours pass with [steps] read from Health Connect (no walk inferred)
+    // and returns the uploaded step counts.
+    private fun stepsUploaded(steps: Long): List<Int> = runBlocking {
+        val health = mockk<HealthConnectManager>()
+        coEvery { health.hasForegroundPermissions() } returns true
+        coEvery { health.hasBackgroundPermission() } returns true
+        coEvery { health.fetchRecentWalkData() } returns WalkDataSummary(
+            totalSteps = steps, totalDistanceMeters = steps * 0.66, distanceSource = "test",
+            walkingSessionsCount = 0, hasExerciseRoutes = false, routePointCount = 0,
+            isWalkInferred = false, startTime = Instant.now(), consentableSessionId = null
+        )
+        coEvery { syncApi.sendHeartbeat(any(), any()) } returns retrofit2.Response.success(
+            HeartbeatResponseDto("ok", mcp_server_active = true)
+        )
+        val uploads = mutableListOf<WalkDataSummaryDto>()
+        coEvery { syncApi.uploadWalk(any(), capture(uploads)) } returns retrofit2.Response.success(
+            SyncResponse(status = "success", message = "Walk ingested")
+        )
+        WalkHeuristicsWorker(
+            context, workerParams, pocketIdAuth, syncApi,
+            etHourOverride = 3, injectedHealthManager = health
+        ).doWork()
+        uploads.map { it.step_count }
+    }
+
+        @Test
+        fun `today's steps upload even when an earlier day's count was higher`() {
+        every { sharedPrefs.getLong("last_step_count", 0L) } returns 5480L
+        every { sharedPrefs.getString("last_step_day", "") } returns "2026-12-19"
+        assertEquals(listOf(925), stepsUploaded(925))
+        verify { prefsEditor.putString("last_step_day", todayEt) }
+        }
+
+        @Test
+        fun `a count saved before the day was recorded is not trusted`() {
+        // Installs from before this fix have last_step_count but no last_step_day.
+        every { sharedPrefs.getLong("last_step_count", 0L) } returns 5480L
+        assertEquals(listOf(925), stepsUploaded(925))
+        }
+
+        @Test
+        fun `a small increase on the same day still waits`() {
+        every { sharedPrefs.getLong("last_step_count", 0L) } returns 900L
+        every { sharedPrefs.getString("last_step_day", "") } returns todayEt
+        assertEquals(emptyList<Int>(), stepsUploaded(925))
+        }
+
+        @Test
+        fun `a new day with few steps uploads nothing yet`() {
+        every { sharedPrefs.getLong("last_step_count", 0L) } returns 5480L
+        every { sharedPrefs.getString("last_step_day", "") } returns "2026-12-19"
+        assertEquals(emptyList<Int>(), stepsUploaded(300))
         }
 
 }
