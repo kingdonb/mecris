@@ -12,6 +12,7 @@ import com.mecris.go.sync.HeartbeatRequestDto
 import com.mecris.go.sync.SyncServiceApi
 import com.mecris.go.sync.WalkDataSummaryDto
 import java.time.Instant
+import java.time.LocalDateTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.TimeUnit
@@ -23,7 +24,8 @@ class WalkHeuristicsWorker @JvmOverloads constructor(
     workerParams: WorkerParameters,
     private val injectedAuth: PocketIdAuthRepository? = null,
     private val injectedSyncApi: SyncServiceApi? = null,
-    private val etHourOverride: Int? = null
+    private val etHourOverride: Int? = null,
+    private val localNowOverride: LocalDateTime? = null
 ) : CoroutineWorker(appContext, workerParams) {
 
     private val pocketIdAuth = injectedAuth ?: PocketIdAuthRepository.getInstance(applicationContext)
@@ -139,8 +141,16 @@ class WalkHeuristicsWorker @JvmOverloads constructor(
                         )
                     } ?: emptyList()
 
-                    if (debtGoals.isNotEmpty()) {
-                        val fuzzMinutes = (5..35).random().toLong()
+                    val fuzzMinutes = (5..35).random().toLong()
+                    val nagAt = (localNowOverride ?: LocalDateTime.now()).plusMinutes(fuzzMinutes)
+                    val couldFire = components != null && DelayedNagWorker.couldFireAt(
+                        components.arabic, components.walk, components.greek, nagAt,
+                        prefs.getLong(WalkSuppression.PREF_KEY, 0L)
+                    ) { key -> prefs.getLong(key, 0L) }
+
+                    if (debtGoals.isNotEmpty() && !couldFire) {
+                        Log.i("WalkHeuristicsWorker", "Goal debt detected (${debtGoals.joinToString("+")}), but no nag could fire yet. Not scheduling.")
+                    } else if (debtGoals.isNotEmpty()) {
                         Log.i("WalkHeuristicsWorker", "Goal debt detected (${debtGoals.joinToString("+")}). Scheduling fuzzy nag in $fuzzMinutes mins.")
 
                         val delayedRequest = OneTimeWorkRequestBuilder<DelayedNagWorker>()
