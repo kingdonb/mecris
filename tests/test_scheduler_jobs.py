@@ -70,7 +70,18 @@ def _mock_mcp(is_leader=True):
     m = MagicMock()
     m.scheduler = MagicMock()
     m.scheduler.is_leader = is_leader
+    # The jobs ask scheduler._ACTIVE_LEADER, not mcp_server.scheduler (2026-12-21).
+    import scheduler as _sched
+    _sched._ACTIVE_LEADER = m.scheduler
     return m
+
+
+@pytest.fixture(autouse=True)
+def _leader_jobs_switched_on(monkeypatch):
+    """These tests cover each job's work, so every job is switched on here."""
+    import scheduler as _sched
+    monkeypatch.setenv("MECRIS_LEADER_JOBS", "all")
+    monkeypatch.setattr(_sched, "_ACTIVE_LEADER", None)
 
 
 # ═════════════════════════════════════════════════════════════════════════════

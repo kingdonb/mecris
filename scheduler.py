@@ -33,6 +33,58 @@ NEON_RETRY_MINUTES = 5
 TICK_FOLLOW_SECONDS = 15
 
 
+# The leader's background jobs. Until 2026-12-21 each job asked
+# `from mcp_server import scheduler` whether it led. The server runs as
+# `python mcp_server.py`, so that import loaded a second copy of the module whose
+# scheduler never leads: every job returned at once and none had run for months.
+# The phone and the Akamai cron did the work in the meantime.
+# Owner decision 2026-12-21: the jobs stay, because a new user with no cloud account
+# tries Mecris by starting this server. Each one fires on the tick and logs that it
+# fired, with the names of the keys it would use. Its work stays off until it is
+# named in MECRIS_LEADER_JOBS (comma-separated, or "all"), so each can be checked
+# and switched on by itself. "keys" are environment variable names, never values.
+_BEEMINDER_KEYS = ("BEEMINDER_USERNAME", "BEEMINDER_AUTH_TOKEN", "MASTER_ENCRYPTION_KEY")
+_TWILIO_KEYS = ("TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "TWILIO_WHATSAPP_FROM", "TWILIO_TO_NUMBER")
+LEADER_JOBS: Dict[str, Dict[str, Any]] = {
+    "reminder": {"keys": ("NEON_DB_URL", *_BEEMINDER_KEYS, *_TWILIO_KEYS, "OPENWEATHER_API_KEY")},
+    "language_sync": {"keys": ("NEON_DB_URL", "CLOZEMASTER_EMAIL", "CLOZEMASTER_PASSWORD", *_BEEMINDER_KEYS)},
+    "walk_sync": {"keys": ("NEON_DB_URL", *_BEEMINDER_KEYS)},
+    "helix_balance": {"keys": ("NEON_DB_URL", "HELIX_BILLING_API_TOKEN", *_BEEMINDER_KEYS)},
+    "cooperative_monitor": {"keys": ("NEON_DB_URL", *_TWILIO_KEYS)},
+    "archivist": {"keys": ()},
+}
+# The scheduler whose leader jobs are registered in this process, if any.
+_ACTIVE_LEADER: Optional["MecrisScheduler"] = None
+
+
+def enabled_leader_jobs() -> frozenset:
+    """Jobs whose work is switched on. None by default (owner decision 2026-12-21)."""
+    names = {n.strip() for n in os.environ.get("MECRIS_LEADER_JOBS", "").split(",")}
+    if "all" in names:
+        return frozenset(LEADER_JOBS)
+    return frozenset(names & set(LEADER_JOBS))
+
+
+def _leader_job_fires(name: str) -> bool:
+    """Log one firing of a leader job. True when its work is switched on.
+
+    False, and no log line, when this process does not lead. The line carries the
+    names of the job's keys and whether each is set: no values, no user id.
+    """
+    lead = _ACTIVE_LEADER
+    if lead is None or not lead.is_leader:
+        return False
+    on = name in enabled_leader_jobs()
+    keys = LEADER_JOBS[name]["keys"]
+    have = [k for k in keys if os.environ.get(k)]
+    lack = [k for k in keys if not os.environ.get(k)]
+    logger.info(
+        f"Leader job {name} fired: {'on' if on else 'off'}; "
+        f"keys set: {', '.join(have) or 'none'}; keys not set: {', '.join(lack) or 'none'}"
+    )
+    return on
+
+
 def default_lock_path(user_id: Optional[str]) -> str:
     """One leader lock per user on this machine (MECRIS_LEADER_LOCK overrides)."""
     override = os.environ.get("MECRIS_LEADER_LOCK")
@@ -100,10 +152,10 @@ async def _global_reminder_job(trigger_func_name: str, user_id: str):
     Background job that runs on the leader.
     """
     try:
-        from mcp_server import trigger_reminder_check, scheduler
-        if not scheduler.is_leader:
+        if not _leader_job_fires("reminder"):
             return
-            
+        from mcp_server import trigger_reminder_check
+
         logger.info(f"Background job (Leader) for {user_id}: Checking for reminders (with fuzz)...")
         result = await trigger_reminder_check(user_id=user_id, apply_fuzz=True)
         if result.get("triggered"):
@@ -117,10 +169,10 @@ async def _global_language_sync_job(user_id: str):
     Now uses a fixed interval for reliability.
     """
     try:
-        from mcp_server import scheduler, language_sync_service
-        if not scheduler.is_leader:
+        if not _leader_job_fires("language_sync"):
             return
-            
+        from mcp_server import language_sync_service
+
         logger.info(f"Background job (Leader) for {user_id}: Syncing Clozemaster stats to Beeminder...")
         
         # Perform sync
@@ -150,8 +202,7 @@ async def _global_helix_balance_job(user_id: str):
     Both actors share the requestid scheme + Neon log, so a race dedupes (422).
     """
     try:
-        from mcp_server import scheduler
-        if not scheduler.is_leader:
+        if not _leader_job_fires("helix_balance"):
             return
 
         from scripts.helix_balance_scraper import (
@@ -177,10 +228,10 @@ async def _global_walk_sync_job(user_id: str):
     Background job that checks Neon for pending walk inferences and syncs them to Beeminder.
     """
     try:
-        from mcp_server import scheduler, get_user_beeminder_client
-        if not scheduler.is_leader:
+        if not _leader_job_fires("walk_sync"):
             return
-            
+        from mcp_server import get_user_beeminder_client
+
         beeminder_client = get_user_beeminder_client(user_id)
             
         neon_url = os.getenv("NEON_DB_URL")
@@ -258,8 +309,7 @@ async def _global_archivist_job(user_id: str):
     Yields silently when a human session is active.
     """
     try:
-        from mcp_server import scheduler
-        if not scheduler.is_leader:
+        if not _leader_job_fires("archivist"):
             return
 
         from ghost.archivist import run as archivist_run
@@ -274,8 +324,7 @@ async def _global_cooperative_monitor_job(user_id: str):
     Background job that monitors the Android heartbeat and sends alerts if dark for > 4 hours.
     """
     try:
-        from mcp_server import scheduler
-        if not scheduler.is_leader:
+        if not _leader_job_fires("cooperative_monitor"):
             return
             
         neon_url = os.getenv("NEON_DB_URL")
@@ -533,6 +582,9 @@ class MecrisScheduler:
         if is_human_present(SYSTEM_LOCK_PATH):
             logger.info("Human presence detected. Proceeding with autonomous registration (observant mode).")
         
+        # The jobs ask this scheduler, not an imported one, whether it leads.
+        global _ACTIVE_LEADER
+        _ACTIVE_LEADER = self
         # Every job fires on the tick grid, so Neon wakes once per tick.
         tick_start = getattr(self, "_tick_anchor", None)
         for attempt in range(5):

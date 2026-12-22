@@ -20,7 +20,10 @@ async def test_scheduler_to_mcp_circular_import_safety():
         mock_trigger(user_id)
         return {"triggered": True}
     mock_mcp_server.trigger_reminder_check = async_trigger    
-    with patch.dict("sys.modules", {"mcp_server": mock_mcp_server}):
+    import scheduler as sched_mod
+    with patch.dict("sys.modules", {"mcp_server": mock_mcp_server}), \
+         patch.dict("os.environ", {"MECRIS_LEADER_JOBS": "reminder"}), \
+         patch.object(sched_mod, "_ACTIVE_LEADER", mock_mcp_server.scheduler):
         from scheduler import _global_reminder_job
 
         # This shouldn't raise ImportError or any other exception

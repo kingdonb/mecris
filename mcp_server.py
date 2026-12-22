@@ -10,6 +10,11 @@ import sys
 import random
 import hashlib
 
+# Started as `python mcp_server.py`, this module is `__main__`. Without this alias a
+# later `import mcp_server` (the scheduler's jobs do it) loads a second copy with its
+# own scheduler that never leads, and its own clients (found 2026-12-21).
+sys.modules.setdefault("mcp_server", sys.modules[__name__])
+
 # Logging configuration.
 #
 # Two sinks:
