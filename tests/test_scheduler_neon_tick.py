@@ -102,7 +102,7 @@ async def test_neon_lease_uses_the_long_timeout(lock_path):
     with patch("scheduler.psycopg2", psycopg2), patch.object(a, "_start_leader_jobs", AsyncMock()):
         await a._attempt_leadership()
     claim = next(c for c in cur.execute.call_args_list if "heartbeat <" in c.args[0])
-    _, now, _, _, timeout = claim.args[1]
+    _, now, _, _, timeout, _ = claim.args[1]
     import scheduler
     assert now - timeout == timedelta(minutes=scheduler.LEADER_LEASE_MINUTES)
 
