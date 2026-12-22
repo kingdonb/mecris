@@ -25,7 +25,8 @@ class WalkHeuristicsWorker @JvmOverloads constructor(
     private val injectedAuth: PocketIdAuthRepository? = null,
     private val injectedSyncApi: SyncServiceApi? = null,
     private val etHourOverride: Int? = null,
-    private val localNowOverride: LocalDateTime? = null
+    private val localNowOverride: LocalDateTime? = null,
+    private val injectedHealthManager: HealthConnectManager? = null
 ) : CoroutineWorker(appContext, workerParams) {
 
     private val pocketIdAuth = injectedAuth ?: PocketIdAuthRepository.getInstance(applicationContext)
@@ -52,9 +53,11 @@ class WalkHeuristicsWorker @JvmOverloads constructor(
         
         // 1. Inertia Logic: Check if we already hit the "COMPLETED" state today
         val lastSyncedDay = prefs.getString("last_synced_day", "")
-        val lastStepCount = prefs.getLong("last_step_count", 0L)
+        val lastStepCount = WorkerPolicy.stepBaseline(
+            prefs.getString("last_step_day", ""), today, prefs.getLong("last_step_count", 0L)
+        )
         
-        Log.d("WalkHeuristicsWorker", "Executing background check for $today (Last steps: $lastStepCount)")
+        Log.d("WalkHeuristicsWorker", "Executing background check for $today (Steps uploaded today: $lastStepCount)")
         
         // 4. Proactive Token Refresh
         val token = pocketIdAuth.getAccessTokenSuspend().also { phases.add("auth") }
@@ -173,7 +176,7 @@ class WalkHeuristicsWorker @JvmOverloads constructor(
             }
         }
 
-        val healthManager = HealthConnectManager(applicationContext)
+        val healthManager = injectedHealthManager ?: HealthConnectManager(applicationContext)
         phases.add("health")
         
         if (!healthManager.hasForegroundPermissions() || !healthManager.hasBackgroundPermission()) {
@@ -209,6 +212,7 @@ class WalkHeuristicsWorker @JvmOverloads constructor(
                         prefs.edit()
                             .putString("last_synced_day", if (summary.isWalkInferred) today else lastSyncedDay)
                             .putLong("last_step_count", summary.totalSteps)
+                            .putString("last_step_day", today)
                             .apply()
                     } else {
                         Log.e("WalkHeuristicsWorker", "Cloud Sync FAILED: ${syncResponse.code()}")
