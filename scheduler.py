@@ -108,6 +108,9 @@ class LocalLeaderLock:
     def __init__(self, path: str):
         self.path = path
         self._fd: Optional[int] = None
+        # The id found in the file when this process took the lock: a holder that
+        # died without releasing it. None after a clean release or on a new file.
+        self.inherited_from: Optional[str] = None
 
     @property
     def held(self) -> bool:
@@ -122,6 +125,9 @@ class LocalLeaderLock:
         except OSError:
             os.close(fd)
             return False
+        previous = os.read(fd, 64).decode(errors="ignore").strip()
+        self.inherited_from = previous if previous and previous != process_id else None
+        os.lseek(fd, 0, os.SEEK_SET)
         os.ftruncate(fd, 0)
         os.write(fd, process_id.encode())
         os.fsync(fd)
@@ -533,11 +539,15 @@ class MecrisScheduler:
             try:
                 with psycopg2.connect(self.neon_url) as conn:
                     with conn.cursor() as cur:
-                        # 1. Try to claim if slot is empty or stale
+                        # 1. Try to claim if the slot is empty, stale, or held by the dead
+                        # process this one took the local lock from. Holding that lock
+                        # proves the process is gone, so its lease need not run out:
+                        # on 2026-12-21 a restart left no leader for up to 105 minutes.
+                        # With nobody inherited the id is NULL, which matches no row.
                         cur.execute(
                             "UPDATE scheduler_election SET process_id = %s, heartbeat = %s "
-                            "WHERE user_id = %s AND role = 'leader' AND (process_id = %s OR heartbeat < %s OR process_id IS NULL)",
-                            (self.process_id, now, self.user_id, self.process_id, timeout)
+                            "WHERE user_id = %s AND role = 'leader' AND (process_id = %s OR heartbeat < %s OR process_id IS NULL OR process_id = %s)",
+                            (self.process_id, now, self.user_id, self.process_id, timeout, self._local_lock.inherited_from)
                         )
                         
                         if cur.rowcount > 0:

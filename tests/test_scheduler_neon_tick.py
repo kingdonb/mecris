@@ -15,6 +15,7 @@ plan. The rules now:
   jobstore only added polling.
 """
 import json
+import os
 import pathlib
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -101,7 +102,7 @@ async def test_neon_lease_uses_the_long_timeout(lock_path):
     with patch("scheduler.psycopg2", psycopg2), patch.object(a, "_start_leader_jobs", AsyncMock()):
         await a._attempt_leadership()
     claim = next(c for c in cur.execute.call_args_list if "heartbeat <" in c.args[0])
-    _, now, _, _, timeout = claim.args[1]
+    _, now, _, _, timeout, _ = claim.args[1]
     import scheduler
     assert now - timeout == timedelta(minutes=scheduler.LEADER_LEASE_MINUTES)
 
@@ -175,3 +176,60 @@ def test_a_non_string_user_id_still_builds_a_scheduler(tmp_path):
         s = scheduler.MecrisScheduler()
     assert s._local_lock.path.startswith("/tmp/mecris_leader_")
     assert scheduler.default_lock_path(MagicMock()) == "/tmp/mecris_leader_default.lock"
+
+
+# --- 2026-12-21: a restart left no leader for up to 105 minutes. The old leader was
+# killed with its Neon lease still running, and the new lock holder waited the lease out.
+# Holding the local lock proves the process named in the lock file is gone. ---
+
+def _kill(s):
+    """The process dies: the OS drops its flock, and the lock file keeps its id."""
+    os.close(s._local_lock._fd)
+    s._local_lock._fd = None
+
+
+@pytest.mark.asyncio
+async def test_new_lock_holder_takes_over_a_killed_leaders_lease_at_once(lock_path):
+    a, b = _make(lock_path, "aaaa0001"), _make(lock_path, "bbbb0002")
+    psycopg2, cur = _neon()
+    now = datetime.now(timezone.utc)
+    with patch("scheduler.psycopg2", psycopg2), \
+         patch.object(a, "_start_leader_jobs", AsyncMock()), patch.object(b, "_start_leader_jobs", AsyncMock()):
+        await a._election_step(now)
+        _kill(a)
+        cur.execute.reset_mock()
+        await b._election_step(now + timedelta(seconds=30))
+    claim = next(c for c in cur.execute.call_args_list if "heartbeat <" in c.args[0])
+    assert claim.args[0].count("process_id = %s") == 3  # SET, own id, the dead holder's id
+    assert claim.args[1][-1] == "aaaa0001"
+    assert b.is_leader is True
+    b.shutdown_lock_only()
+
+
+@pytest.mark.asyncio
+async def test_a_first_or_cleanly_released_lock_inherits_nobody(lock_path):
+    a, b = _make(lock_path, "aaaa0001"), _make(lock_path, "bbbb0002")
+    psycopg2, cur = _neon()
+    now = datetime.now(timezone.utc)
+    with patch("scheduler.psycopg2", psycopg2), \
+         patch.object(a, "_start_leader_jobs", AsyncMock()), patch.object(b, "_start_leader_jobs", AsyncMock()):
+        await a._election_step(now)
+        first = next(c for c in cur.execute.call_args_list if "heartbeat <" in c.args[0])
+        assert first.args[1][-1] is None
+        a.shutdown_lock_only()
+        cur.execute.reset_mock()
+        await b._election_step(now + timedelta(seconds=30))
+    claim = next(c for c in cur.execute.call_args_list if "heartbeat <" in c.args[0])
+    assert claim.args[1][-1] is None
+    b.shutdown_lock_only()
+
+
+@pytest.mark.asyncio
+async def test_the_inherited_id_is_used_only_by_the_process_that_took_the_lock(lock_path):
+    """A leader on another machine is never named in this machine's lock file."""
+    a = _make(lock_path, "aaaa0001")
+    psycopg2, cur = _neon()
+    with patch("scheduler.psycopg2", psycopg2), patch.object(a, "_start_leader_jobs", AsyncMock()):
+        await a._attempt_leadership()  # never took the local lock
+    claim = next(c for c in cur.execute.call_args_list if "heartbeat <" in c.args[0])
+    assert claim.args[1][-1] is None
