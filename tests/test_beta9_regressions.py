@@ -9,6 +9,22 @@ BASE_URL = "http://127.0.0.1:3000"
 TEST_USER_ID = "c0a81a4b-115a-4eb6-bc2c-40908c58bf64"
 AUTH_HEADER = {"Authorization": f"Bearer TestUser {TEST_USER_ID}"}
 
+
+def _spin_is_up() -> bool:
+    try:
+        requests.get(f"{BASE_URL}/version", timeout=2)
+        return True
+    except requests.exceptions.RequestException:
+        return False
+
+
+# These tests need the local Spin service that CI starts. On a machine without it they
+# are skipped; in CI a missing service is a failure, not a skip.
+pytestmark = pytest.mark.skipif(
+    not os.environ.get("CI") and not _spin_is_up(),
+    reason=f"needs a local Spin service at {BASE_URL} (make run-local)",
+)
+
 @pytest.fixture(autouse=True)
 def disable_mock_requests(monkeypatch):
     """Restore real requests for E2E tests."""

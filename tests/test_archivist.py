@@ -23,6 +23,13 @@ from ghost.presence import PresenceStatus
 # Fixtures
 # ---------------------------------------------------------------------------
 
+@pytest.fixture(autouse=True)
+def _no_cli_on_this_machine():
+    """run() also yields to a live Mecris CLI; the answer must not come from this machine."""
+    with patch("ghost.archivist.is_mecris_cli_active", return_value=False):
+        yield
+
+
 @pytest.fixture
 def lock_file(tmp_path):
     return str(tmp_path / "presence.lock")
