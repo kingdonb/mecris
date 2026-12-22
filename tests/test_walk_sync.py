@@ -55,9 +55,11 @@ async def test_global_walk_sync_job_success():
     with env_patch, db_patch:
         with patch("mcp_server.scheduler", mock_scheduler_obj), \
              patch("mcp_server.get_user_beeminder_client", return_value=mock_beeminder), \
+             patch.dict(os.environ, {"MECRIS_LEADER_JOBS": "walk_sync"}), \
              patch("psycopg2.connect", return_value=mock_conn):
 
             import scheduler
+            scheduler._ACTIVE_LEADER = mock_scheduler_obj  # the job asks this, not mcp_server
             # Patch psycopg2 in the scheduler module's namespace
             with patch.object(scheduler, "psycopg2") as mock_p2:
                 mock_p2.connect.return_value = mock_conn
@@ -91,5 +93,6 @@ async def test_global_walk_sync_job_skips_when_not_leader():
     with env_patch, db_patch:
         with patch("mcp_server.scheduler", mock_scheduler_obj):
             import scheduler
+            scheduler._ACTIVE_LEADER = mock_scheduler_obj
             await scheduler._global_walk_sync_job("user-id")
             # Should return early (asserted by lack of other calls if we mocked more)

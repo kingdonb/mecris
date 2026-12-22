@@ -220,8 +220,11 @@ class TestGlobalArchivistJob:
         mock_sched.is_leader = True
 
         with patch.dict("sys.modules", {"mcp_server": MagicMock(scheduler=mock_sched)}), \
+             patch.dict("os.environ", {"MECRIS_LEADER_JOBS": "archivist"}), \
              patch("ghost.archivist.run") as mock_run:
             from scheduler import _global_archivist_job
+            import scheduler as sched_mod
+            sched_mod._ACTIVE_LEADER = mock_sched  # the job asks this, not mcp_server
             await _global_archivist_job("test-user")
 
         mock_run.assert_called_once()
@@ -247,9 +250,11 @@ class TestGlobalArchivistJob:
         mock_sched.is_leader = True
 
         with patch.dict("sys.modules", {"mcp_server": MagicMock(scheduler=mock_sched)}), \
+             patch.dict("os.environ", {"MECRIS_LEADER_JOBS": "archivist"}), \
              patch("ghost.archivist.run", side_effect=RuntimeError("boom")):
             from scheduler import _global_archivist_job
             import scheduler as sched_mod
+            sched_mod._ACTIVE_LEADER = mock_sched
             with patch.object(sched_mod, "logger") as mock_logger:
                 # Must not raise
                 await _global_archivist_job("test-user")
