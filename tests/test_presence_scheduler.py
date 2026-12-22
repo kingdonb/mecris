@@ -58,6 +58,26 @@ class TestIsMecrisCliActive:
         mock.returncode = returncode
         return mock
 
+    # --- 2026-12-21: "cli.main" also matched "hermes_cli.main" (another app on the
+    # same machine), so the archivist always saw a human at the Mecris CLI. ---
+
+    def test_pattern_matches_only_the_mecris_cli(self):
+        import re
+        from ghost.presence import MECRIS_CLI_PATTERN
+        assert re.search(MECRIS_CLI_PATTERN, "python -m cli.main")
+        assert re.search(MECRIS_CLI_PATTERN, "/x/.venv/bin/python -m cli.main pulse --watch")
+        assert not re.search(MECRIS_CLI_PATTERN, "/Apps/Hermes/bin/python3 -m hermes_cli.main --profile default gateway run")
+        assert not re.search(MECRIS_CLI_PATTERN, "python -m cli.mainframe")
+        assert not re.search(MECRIS_CLI_PATTERN, "vim cli/main.py")
+
+    def test_pgrep_is_given_that_pattern(self):
+        from ghost.presence import MECRIS_CLI_PATTERN
+        with patch("ghost.presence.subprocess.run", return_value=self._pgrep_result("")) as run:
+            is_mecris_cli_active()
+        argv = run.call_args.args[0]
+        assert argv[0] == "pgrep" and argv[-1] == MECRIS_CLI_PATTERN
+        assert not MECRIS_CLI_PATTERN.startswith("-")  # pgrep would read it as an option
+
     def test_returns_true_when_other_pid_found(self):
         foreign_pid = str(os.getpid() + 1)
         with patch("ghost.presence.subprocess.run", return_value=self._pgrep_result(foreign_pid + "\n")):

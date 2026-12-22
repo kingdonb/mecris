@@ -142,16 +142,23 @@ def presence_lock(lock_path: Optional[str] = None):
 
 # ─── Composite presence detection (kingdonb/mecris#211) ─────────────────────
 
+# bin/mecris runs `python -m cli.main`. Until 2026-12-21 the pattern was "cli.main",
+# which also matched other apps (`python -m hermes_cli.main`), so the archivist saw a
+# human at the Mecris CLI whenever one of them ran. "[-]m" keeps pgrep from reading
+# the pattern as an option.
+MECRIS_CLI_PATTERN = r"[-]m cli\.main( |$)"
+
+
 def is_mecris_cli_active() -> bool:
     """Return True if an interactive mecris CLI process is currently running.
 
-    Uses ``pgrep -f cli.main`` to search process command lines.  Filters out
+    Uses ``pgrep -f`` with MECRIS_CLI_PATTERN to search process command lines.  Filters out
     the current process so that a background agent calling this from within a
     mecris process doesn't falsely detect itself.
     """
     try:
         result = subprocess.run(
-            ["pgrep", "-f", "cli.main"],
+            ["pgrep", "-f", MECRIS_CLI_PATTERN],
             capture_output=True,
             text=True,
             timeout=5,
