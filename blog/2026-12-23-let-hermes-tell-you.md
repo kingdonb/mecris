@@ -257,7 +257,7 @@ What did work for real that day is its older sibling, a route that watches only 
 
 Being told is not being upgraded. On a row that is only tracked, nothing changes until someone changes it. If something in your repository opens upgrade pull requests, such as Renovate, you can merge one. Or you can press **Update** in the flux-retro dashboard, which shows you the exact lines before it commits them.
 
-Those two are becoming one. On flux-retro's `main`, a dashboard release that matches an open proposal [also merges it](https://github.com/kingdonb/flux-retro/blob/main/docs/accepting-proposals.md), so the pull request should close by itself. That is [new](https://github.com/kingdonb/flux-retro/pull/70) and was not in a numbered release that evening (the latest was 0.3.2). We have not yet seen GitHub close a pull request this way.
+Those two are becoming one. As of [flux-retro 0.3.3](https://github.com/kingdonb/flux-retro/releases/tag/v0.3.3), released this same evening, a dashboard release that matches an open proposal [also merges it](https://github.com/kingdonb/flux-retro/blob/main/docs/accepting-proposals.md). We have seen it work once: on December 24 at 02:36:14 UTC, a dashboard release of podinfo 7.1.0, on a test workload, merged [this pull request](https://github.com/urmanac/chudmax-mcp/pull/102), and GitHub showed it as merged two seconds later. We had opened that pull request by hand for the test.
 
 ## What else is worth telling it?
 
