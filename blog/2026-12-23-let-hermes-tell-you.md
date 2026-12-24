@@ -249,9 +249,11 @@ The made-up event in step 4 went straight to Hermes, so it did not test the Prov
 
 ## What has worked so far
 
-As of the evening of December 23, our general route, the one described here, has passed a test with a sample event. No real release had come through it yet.
+Our general route, the one described here, carried its first real release on the evening of December 23, our time: flux-retro 0.3.3. Flux announced it at 02:49:13 UTC on December 24, and the agent's message went out 14 seconds later.
 
-What did work for real that day is its older sibling, a route that watches only for Hermes itself. Upstream pushed Hermes v1.1.0 to Docker Hub at 20:37:42 UTC, and by 20:41:38 Flux had posted it to the agent. Four minutes was luck: that check runs every 30 minutes.
+It got one thing wrong. It said the version "may be outside the range this row follows", and it was inside. flux-retro can make two policies for a row, one for its range and one for the newest version of all. Both had picked 0.3.3 at the same moment, and our script believed whichever event came first. [We changed it](https://github.com/urmanac/chudmax-mcp/pull/104) so that the row's own policy speaks first. If you copied `version_event.py` before that change, copy it again.
+
+Its older sibling, a route that watches only for Hermes itself, had already worked for real that day. Upstream pushed Hermes v1.1.0 to Docker Hub at 20:37:42 UTC, and by 20:41:38 Flux had posted it to the agent. Four minutes was luck: that check runs every 30 minutes.
 
 ## Then a person decides
 
