@@ -152,13 +152,13 @@ spec:
 
 Careful: if no other NetworkPolicy selects your Hermes pod, this one also closes its other ports to the rest of the cluster. Ours has a second policy that admits its web app.
 
-**Copy the script, and create the folder it remembers things in.** [`version_event.py`](https://github.com/urmanac/chudmax-mcp/blob/main/tools/hermes/version_event.py) keeps the last version it told you about in `/opt/data/repo-read/version-state.json`. It does not create that folder. Without it the script fails, Hermes drops the event, and you hear nothing. So make the folder first, as the user Hermes runs as:
+**Copy the script.** [`version_event.py`](https://github.com/urmanac/chudmax-mcp/blob/main/tools/hermes/version_event.py) keeps the last version it told you about in `/opt/data/repo-read/version-state.json`. It makes that folder itself if it is missing. Copy it in as the user Hermes runs as:
 
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/urmanac/chudmax-mcp/main/tools/hermes/version_event.py
 
 kubectl -n your-hermes-namespace exec deploy/your-hermes -c your-container -- \
-  /command/s6-setuidgid hermes mkdir -p /opt/data/scripts /opt/data/repo-read
+  /command/s6-setuidgid hermes mkdir -p /opt/data/scripts
 
 kubectl -n your-hermes-namespace exec -i deploy/your-hermes -c your-container -- \
   /command/s6-setuidgid hermes sh -c 'cat > /opt/data/scripts/version_event.py' < version_event.py
@@ -197,7 +197,7 @@ kubectl -n your-hermes-namespace exec deploy/your-hermes -c your-container -- \
   --payload '{"involvedObject":{"kind":"ImagePolicy","namespace":"test","name":"demo"},"message":"Latest image tag for example.com/demo resolved to 1.1.0 (previously example.com/demo:1.0.0)"}'
 ```
 
-A message should arrive on Telegram. If the response says `"status": "ignored"` with `"reason": "script"`, the script failed, was not found, or had nothing to say. Check the folder first. The script also tells you about each version only once, so raise the numbers to test again.
+A message should arrive on Telegram. If the response says `"status": "ignored"` with `"reason": "script"`, the script failed, was not found, or had nothing to say. The script tells you about each version only once, so raise the numbers to test again.
 
 ## 5. Connect Flux
 
@@ -251,7 +251,7 @@ The made-up event in step 4 went straight to Hermes, so it did not test the Prov
 
 Our general route, the one described here, carried its first real release on the evening of December 23, our time: flux-retro 0.3.3. Flux announced it at 02:49:13 UTC on December 24, and the agent's message went out 14 seconds later.
 
-It got one thing wrong. It said the version "may be outside the range this row follows", and it was inside. flux-retro can make two policies for a row, one for its range and one for the newest version of all. Both had picked 0.3.3 at the same moment, and our script believed whichever event came first. [We changed it](https://github.com/urmanac/chudmax-mcp/pull/104) so that the row's own policy speaks first. If you copied `version_event.py` before that change, copy it again.
+It got one thing wrong. It said the version "may be outside the range this row follows", and it was inside. flux-retro can make two policies for a row, one for its range and one for the newest version of all. Both had picked 0.3.3 at the same moment, and our script believed whichever event came first. [We changed it](https://github.com/urmanac/chudmax-mcp/pull/104) so that the row's own policy speaks first. The script now also [makes its own folder](https://github.com/urmanac/chudmax-mcp/pull/105), which used to be a step in this post. If you copied `version_event.py` before either change, copy it again.
 
 Its older sibling, a route that watches only for Hermes itself, had already worked for real that day. Upstream pushed Hermes v1.1.0 to Docker Hub at 20:37:42 UTC, and by 20:41:38 Flux had posted it to the agent. Four minutes was luck: that check runs every 30 minutes.
 
