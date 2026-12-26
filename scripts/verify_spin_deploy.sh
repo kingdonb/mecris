@@ -153,7 +153,9 @@ if [[ "$neon_ok" == 1 ]]; then
     if [[ "$burned_before" =~ ^[0-9]+$ && "$burned_after" =~ ^[0-9]+$ ]] && (( burned_after >= burned_before + 2 || (burned_after > 0 && burned_after >= REFUSAL_CAP) )); then
         echo "  ok    burned-key refusals counted in internal_refusals ($burned_before -> $burned_after today)"
     else
-        # Only v0.3 counts refusals: an older service may still be answering.
+        # Only v0.3 counts refusals: an older service may still be answering. From 0.3.1 the
+        # count also needs the key-value store, and a database error during an earlier
+        # refusal today uses up one of the day's writes.
         stop "burned-key refusals not counted in internal_refusals ('$burned_before' -> '$burned_after')"
     fi
     probe_after="$(neon refusals trigger-reminders probe)"

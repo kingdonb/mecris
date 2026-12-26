@@ -1210,8 +1210,9 @@ async fn fetch_forecast(lp_id: i64, slug_name: &str, ua: &str, sess: &str, csrf:
 /// so the cron outcome says "scrape failed" and the next run tries again.
 async fn run_clozemaster_scraper(db: &str, uid: &str) -> anyhow::Result<()> {
     let conn = Connection::open(db).await?;
-    let rs = conn.query("SELECT clozemaster_email_encrypted, clozemaster_password_encrypted FROM users WHERE pocket_id_sub = $1", &[ParameterValue::Str(uid.to_string())]).await?.collect().await?;
+    let rs = conn.query("SELECT clozemaster_email_encrypted, clozemaster_password_encrypted, beeminder_token_encrypted FROM users WHERE pocket_id_sub = $1", &[ParameterValue::Str(uid.to_string())]).await?.collect().await?;
     if rs.is_empty() { return Err(anyhow::anyhow!("User not found")); }
+    let uses_beeminder = matches!(&rs[0][2], DbValue::Str(s) if !s.is_empty());
     let email = decrypt_token(match &rs[0][0] { DbValue::Str(s) => s, _ => "" }).await?;
     let pass = decrypt_token(match &rs[0][1] { DbValue::Str(s) => s, _ => "" }).await?;
     let ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36";
@@ -1261,7 +1262,8 @@ async fn run_clozemaster_scraper(db: &str, uid: &str) -> anyhow::Result<()> {
                 next_7_days_reviews = CASE WHEN $10 THEN EXCLUDED.next_7_days_reviews ELSE language_stats.next_7_days_reviews END, \
                 beeminder_last_sync = CASE WHEN language_stats.current_reviews IS DISTINCT FROM EXCLUDED.current_reviews THEN NULL ELSE language_stats.beeminder_last_sync END, \
                 beeminder_slug = EXCLUDED.beeminder_slug, daily_completions = EXCLUDED.daily_completions, last_points = EXCLUDED.last_points, total_points = EXCLUDED.total_points, last_updated = CURRENT_TIMESTAMP", &[ParameterValue::Str(uid.to_string()), ParameterValue::Str(lang.to_uppercase()), ParameterValue::Int32(cur), ParameterValue::Int32(tom), ParameterValue::Int32(n7), ParameterValue::Str(beem.to_string()), ParameterValue::Int32(compl), ParameterValue::Int32(tot), ParameterValue::Int32(tot), ParameterValue::Boolean(forecast.is_some())]).await?;
-            if !beem.is_empty() {
+            // Without a stored token there is no Beeminder to update, and that is no failure.
+            if !beem.is_empty() && uses_beeminder {
                 let now_ny = chrono::Utc::now().with_timezone(&chrono_tz::America::New_York);
                 let today_ny = now_ny.format("%Y-%m-%d").to_string();
                 let already_synced = if lsync.is_empty() { false } else { match chrono::NaiveDateTime::parse_from_str(lsync.split('.').next().unwrap_or(""), "%Y-%m-%d %H:%M:%S") { Ok(ndt) => chrono::Utc.from_utc_datetime(&ndt).with_timezone(&chrono_tz::America::New_York).format("%Y-%m-%d").to_string() == today_ny, Err(_) => false } };
