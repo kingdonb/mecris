@@ -64,6 +64,20 @@ def test_server_quiets_httpx_and_httpcore_itself(no_scraper_side_effect):
     assert logging.getLogger("httpcore").getEffectiveLevel() >= logging.WARNING
 
 
+def test_server_quiets_urllib3_header_warnings():
+    """urllib3.connection repeats the whole request URL when an answer has a malformed header."""
+    log = logging.getLogger("urllib3.connection")
+    saved = log.level
+    log.setLevel(logging.NOTSET)
+    try:
+        _fresh_import()
+        assert not log.isEnabledFor(logging.WARNING)
+        assert log.isEnabledFor(logging.ERROR)
+    finally:
+        log.setLevel(saved)
+        sys.modules.pop("mcp_server", None)
+
+
 def test_auth_token_never_reaches_the_log(no_scraper_side_effect, caplog):
     _fresh_import()
     # The import reconfigures logging with force=True, which drops caplog's handler.
@@ -77,6 +91,15 @@ def test_auth_token_never_reaches_the_log(no_scraper_side_effect, caplog):
     logging.getLogger("mecris.beeminder").warning(f"retrying {url}")
     assert SECRET not in caplog.text
     assert "auth_token=" not in caplog.text
+
+
+@pytest.mark.parametrize("name", ["appid", "APPID", "auth_token", "access_token", "api_key"])
+def test_redact_secrets_covers_every_key_parameter(no_scraper_side_effect, name):
+    module = _fresh_import()
+    text = module.redact_secrets(f"401 for url: https://example.test/x?a=1&{name}={SECRET}&units=imperial")
+    assert SECRET not in text
+    assert f"[{name.lower()} redacted]" in text
+    assert text.endswith("&units=imperial")
 
 
 def test_test_session_points_the_log_at_a_temp_file():

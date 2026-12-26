@@ -6,6 +6,18 @@ from typing import Dict, Any, Tuple, Optional
 
 logger = logging.getLogger("mecris")
 
+
+def _failure_reason(exc: Exception) -> str:
+    """Describe a failed request without the exception text, which can repeat the full address."""
+    # Compare with None: a Response with an error status is falsy.
+    response = getattr(exc, "response", None)
+    if response is not None:
+        return f"answered HTTP {response.status_code}"
+    if isinstance(exc, (requests.exceptions.ConnectionError, requests.exceptions.Timeout)):
+        return f"unreachable ({type(exc).__name__})"
+    return f"request failed ({type(exc).__name__})"
+
+
 class WeatherService:
     """Service to handle weather checks for Boris & Fiona walk reminders with caching."""
     
@@ -51,7 +63,7 @@ class WeatherService:
         url = f"https://api.openweathermap.org/data/3.0/onecall?lat={self.lat}&lon={self.lon}&appid={self.api_key}&units=imperial&exclude=minutely,hourly,daily,alerts"
         
         try:
-            logger.info(f"Fetching fresh weather data from OpenWeather 3.0 (lat={self.lat}, lon={self.lon})")
+            logger.info("Fetching fresh weather data from OpenWeather 3.0")
             response = requests.get(url, timeout=10)
             response.raise_for_status()
             data = response.json()
@@ -75,13 +87,14 @@ class WeatherService:
             return weather_data
             
         except Exception as e:
-            logger.error(f"Weather API fetch failed: {e}")
+            reason = _failure_reason(e)
+            logger.error(f"Weather API fetch failed: {reason}")
             # If we have stale data, return it instead of an error to prevent breaking context
             if "data" in self._cache:
                 logger.warning("Returning stale weather data due to API error")
-                return {**self._cache["data"], "stale": True, "error": str(e)}
+                return {**self._cache["data"], "stale": True, "error": reason}
             
-            return {"error": str(e), "source": "error"}
+            return {"error": reason, "source": "error"}
 
     def _update_cache(self, data: Dict[str, Any]):
         """Internal helper to update the local cache."""

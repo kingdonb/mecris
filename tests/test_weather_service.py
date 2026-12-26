@@ -2,12 +2,14 @@
 
 All tests are pure (no network, no DB, no Spin host). Covers yebyen/mecris#163.
 """
+import logging
 import os
 import time
 from datetime import datetime, timedelta
 from unittest.mock import MagicMock, patch
 
 import pytest
+import requests
 
 from services.weather_service import WeatherService
 
@@ -188,3 +190,93 @@ class TestGetWeatherMockAndCache:
                 data = ws.get_weather()
         assert "error" in data
         assert data["source"] == "error"
+
+
+# ---------------------------------------------------------------------------
+# get_weather — a failed request must not repeat its own address
+# ---------------------------------------------------------------------------
+
+FAKE_KEY = "fakeWeatherKey123"
+FAKE_LAT = "12.3456"
+FAKE_LON = "-65.4321"
+
+
+def _http_answer(status, body=b"{}"):
+    """requests.get stand-in: a real Response, so raise_for_status() words its own error."""
+    def fake_get(url, params=None, **kwargs):
+        response = requests.Response()
+        response.status_code = status
+        response.reason = "Test Reason"
+        response.url = requests.Request("GET", url, params=params).prepare().url
+        response._content = body
+        return response
+    return fake_get
+
+
+def _raises(exc_type):
+    """requests.get stand-in: fails with the address in the exception text."""
+    def fake_get(url, params=None, **kwargs):
+        address = requests.Request("GET", url, params=params).prepare().url
+        raise exc_type(f"request failed with url: {address}")
+    return fake_get
+
+
+FAILURES = [
+    pytest.param(_http_answer(401), "answered HTTP 401", id="http-401"),
+    pytest.param(_http_answer(429), "answered HTTP 429", id="http-429"),
+    pytest.param(_http_answer(500), "answered HTTP 500", id="http-500"),
+    pytest.param(_raises(requests.exceptions.ConnectionError), "unreachable (ConnectionError)", id="no-network"),
+    pytest.param(_raises(requests.exceptions.ReadTimeout), "unreachable (ReadTimeout)", id="timeout"),
+    pytest.param(_http_answer(200, b"not json"), "request failed (JSONDecodeError)", id="bad-body"),
+    pytest.param(_raises(ValueError), "request failed (ValueError)", id="unexpected"),
+]
+
+
+class TestFailedRequestKeepsAddressPrivate:
+    @pytest.fixture
+    def service(self, monkeypatch, caplog):
+        monkeypatch.setenv("MOCK_WEATHER", "false")
+        monkeypatch.setenv("OPENWEATHER_API_KEY", FAKE_KEY)
+        monkeypatch.setenv("LATITUDE", FAKE_LAT)
+        monkeypatch.setenv("LONGITUDE", FAKE_LON)
+        # An earlier mcp_server import installs a redacting record factory. Use the plain
+        # one here: the service has to be clean without that second line of defence.
+        factory = logging.getLogRecordFactory()
+        logging.setLogRecordFactory(logging.LogRecord)
+        caplog.set_level(logging.DEBUG, logger="mecris")
+        yield WeatherService()
+        logging.setLogRecordFactory(factory)
+
+    @staticmethod
+    def _assert_private(text):
+        for private in (FAKE_KEY, FAKE_LAT, FAKE_LON):
+            assert private not in text
+
+    @pytest.mark.parametrize("fake_get, reason", FAILURES)
+    @pytest.mark.parametrize("stale", [False, True], ids=["no-cache", "stale-cache"])
+    def test_failure_names_the_reason_only(self, service, caplog, fake_get, reason, stale):
+        if stale:
+            service._cache = {
+                "data": _good_weather(),
+                "expires": datetime.now() - timedelta(minutes=5),
+            }
+        with patch("services.weather_service.requests.get", side_effect=fake_get):
+            result = service.get_weather()
+        _, message = service.is_walk_appropriate(result)
+
+        assert result["error"] == reason
+        assert result.get("stale", False) is stale
+        assert "Weather API fetch failed" in caplog.text
+        assert reason in caplog.text
+        if not stale:
+            assert reason in message
+        for text in (str(result), message, caplog.text):
+            self._assert_private(text)
+
+    def test_successful_fetch_does_not_log_the_position(self, service, caplog):
+        body = b'{"current": {"temp": 50, "weather": [{"main": "Clear", "description": "clear sky"}]}}'
+        with patch("services.weather_service.requests.get", side_effect=_http_answer(200, body)):
+            result = service.get_weather()
+        assert result["temperature"] == 50
+        assert "Fetching fresh weather data" in caplog.text
+        self._assert_private(caplog.text)
