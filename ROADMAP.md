@@ -4,9 +4,9 @@
 
 ## Current Status
 - **Version**: v0.3.1 (2026-12-25)
-- **Next release**: v0.3.0 (Android versionCode 41 + Spin API), tracked in [#360](https://github.com/kingdonb/mecris/issues/360)
+- **Current release**: v0.3.1 (Android versionCode 42 + Spin API). The refresh epic is [#360](https://github.com/kingdonb/mecris/issues/360).
 - **Claude**: Ultra plan, a subscription grant running to about 2027-05-13. Usage credits stay off.
-- **Cloud reminders**: the `trigger-reminders` cron is paused until v0.3.0 deploys (v0.2.0 sent WhatsApp walk reminders at the wrong hours, see [#369](https://github.com/kingdonb/mecris/issues/369)).
+- **Cloud reminders**: the `trigger-reminders` cron is removed while WhatsApp is off (Meta disabled the business account on 2026-11-14, see [#363](https://github.com/kingdonb/mecris/issues/363)). Reminders come from the phone.
 
 This file is the one current plan. The backlog lives in GitHub issues; [#360](https://github.com/kingdonb/mecris/issues/360) is the epic that orders them. Older plans are archived under `attic/` and `docs/attic/`.
 
