@@ -140,8 +140,11 @@ class ClozemasterScraper:
             logger.error(f"Error during Clozemaster login: {e}")
             return False
 
-    async def get_review_forecast(self, lang_slug: str) -> Dict[str, Any]:
-        """Scrape the review forecast and progress for a specific language from React props."""
+    async def get_review_forecast(self, lang_slug: str) -> Optional[Dict[str, Any]]:
+        """Scrape the review forecast and progress for a specific language from React props.
+
+        Returns None when the count could not be read, so a failure never looks like a real 0.
+        """
         data_out = {"today": 0, "tomorrow": 0, "next_7_days": 0, "points": 0, "mastery": 0.0}
         
         try:
@@ -149,7 +152,7 @@ class ClozemasterScraper:
             resp = await self.client.get(f"{self.base_url}/dashboard", cookies=self.cookies)
             if resp.status_code != 200:
                 logger.error(f"Could not load dashboard (Status: {resp.status_code})")
-                return data_out
+                return None
                 
             soup = BeautifulSoup(resp.text, 'html.parser')
             
@@ -162,7 +165,7 @@ class ClozemasterScraper:
             dashboard_div = soup.find('div', {'data-react-class': 'DashboardV5'})
             if not dashboard_div:
                 logger.error("Could not find DashboardV5 React component")
-                return data_out
+                return None
                 
             props_json = html.unescape(dashboard_div['data-react-props'])
             data = json.loads(props_json)
@@ -170,7 +173,11 @@ class ClozemasterScraper:
             pairings = data.get("languagePairings", [])
             for pair in pairings:
                 if pair.get("slug") == lang_slug:
-                    data_out["today"] = pair.get("numReadyForReview", 0)
+                    count = pair.get("numReadyForReview")
+                    if type(count) is not int:  # missing, null, text or bool
+                        logger.error(f"No usable review count for {lang_slug} on the dashboard")
+                        return None
+                    data_out["today"] = count
                     # 'score' is cumulative total points
                     data_out["points"] = pair.get("score", 0)
                     # 'numPointsToday' is a direct activity metric
@@ -186,10 +193,11 @@ class ClozemasterScraper:
                     
                     return data_out
             
-            return data_out
+            logger.error(f"Language {lang_slug} not found on the dashboard")
+            return None
         except Exception as e:
             logger.warning(f"Could not retrieve data for {lang_slug}: {e}")
-            return data_out
+            return None
 
     async def _enrich_with_api_forecast(self, lp_id: int, forecast: Dict[str, Any], lang_slug: str):
         """Call the private API to get the tomorrow/7day forecast with proper headers."""
@@ -297,6 +305,9 @@ async def sync_clozemaster_to_beeminder(dry_run: bool = False, user_id: str = No
             results = {}
             for name, config in languages.items():
                 scraper_data = await scraper.get_review_forecast(config["slug"])
+                if scraper_data is None:
+                    logger.warning(f"No reading for {name}; keeping the last known count")
+                    continue
                 count = scraper_data["today"]
                 goal_slug = config["goal"]
                 
