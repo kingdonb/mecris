@@ -38,3 +38,12 @@ Implement a **Human-Centric Notification Engine** that is solar-aware, narrative
 ## Out of Scope
 - Direct OAuth credential collection via Android UI.
 - Specific deep-linking into individual language categories in Clozemaster.
+
+## What Vacation Mode Means (owner decision, 2026-12-25)
+
+Vacation mode is for a trip while the dogs are boarded. The reminders exist for the dogs' sake, and a trip has plenty of steps in it already.
+
+- **Walk reminders pause** until the date. Built in the cloud reminder gate.
+- **Greek and Arabic nags should pause too.** Not built: the phone only changes the wording of its nags.
+- **Showing every goal as done until the date: deliberately not built.** The home screen shows what was really done.
+- A trip with the dogs along does not call for vacation mode.
