@@ -8,7 +8,7 @@ Mecris is a **persistent cognitive agent system** that extends an AI narrator's 
 
 **This is not a chatbot.** This is a delegation system that helps you stay accountable to your goals and use your time intentionally.
 
-**Current version:** v0.3.0 (2026-11-14). See [CHANGELOG.md](CHANGELOG.md) and [ROADMAP.md](ROADMAP.md).
+**Current version:** v0.3.1 (2026-12-25). See [CHANGELOG.md](CHANGELOG.md) and [ROADMAP.md](ROADMAP.md).
 
 ## Quick Start
 
@@ -152,7 +152,7 @@ See [docs/PI_HARNESS_ROADMAP.md](docs/PI_HARNESS_ROADMAP.md) for the parity matr
 
 ## Current State
 
-- **v0.3.0** is tagged and deployed: Android versionCode 41, the Spin API on Akamai, and the Python MCP server.
+- **v0.3.1** is tagged, and its Spin API is deployed on Akamai. The Android build is versionCode 42.
 - **Reminders come from the phone.** The cloud reminder gates were rebuilt in v0.3.0, but WhatsApp is off: Meta disabled the business account on 2026-11-14, the `trigger-reminders` cron job was removed, and local delivery is set to the console (`REMINDER_DELIVERY_METHOD=console`). The story is in the [2026-11-15 blog post](blog/2026-11-15-the-gates-behind-the-door.md); the plan for new templates is [docs/WALK_REMINDERS.md](docs/WALK_REMINDERS.md) and [#363](https://github.com/kingdonb/mecris/issues/363).
 - **The cloud owns periodic language sync** (`failover-sync`).
 - **Budget**: Claude runs on a subscription; Helix, Groq and OpenRouter spend are tracked separately.
