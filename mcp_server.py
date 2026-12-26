@@ -93,6 +93,8 @@ logging.getLogger("mcp").setLevel(logging.WARNING)
 # httpx logs every request URL at INFO, query string included.
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
+# urllib3 (requests) repeats the whole URL in a WARNING when an answer has a malformed header.
+logging.getLogger("urllib3.connection").setLevel(logging.ERROR)
 
 from datetime import datetime, timedelta, date, timezone
 from typing import List, Dict, Any, Optional

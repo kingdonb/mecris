@@ -64,6 +64,20 @@ def test_server_quiets_httpx_and_httpcore_itself(no_scraper_side_effect):
     assert logging.getLogger("httpcore").getEffectiveLevel() >= logging.WARNING
 
 
+def test_server_quiets_urllib3_header_warnings():
+    """urllib3.connection repeats the whole request URL when an answer has a malformed header."""
+    log = logging.getLogger("urllib3.connection")
+    saved = log.level
+    log.setLevel(logging.NOTSET)
+    try:
+        _fresh_import()
+        assert not log.isEnabledFor(logging.WARNING)
+        assert log.isEnabledFor(logging.ERROR)
+    finally:
+        log.setLevel(saved)
+        sys.modules.pop("mcp_server", None)
+
+
 def test_auth_token_never_reaches_the_log(no_scraper_side_effect, caplog):
     _fresh_import()
     # The import reconfigures logging with force=True, which drops caplog's handler.
