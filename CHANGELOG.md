@@ -4,6 +4,10 @@ All notable changes to Mecris are documented here.
 
 ## [Unreleased]
 
+### Fixed
+
+- **The Python server no longer turns a failed Clozemaster read into 0 reviews.** When the dashboard cannot be loaded, or has no usable count for a language, that language is skipped: nothing is pushed to Beeminder or stored, and the last known count stays. A real 0 is still pushed. The cloud sync has done this since 0.3.1.
+
 ## [0.3.1] — 2026-12-25 — Say when something did not happen
 
 The cloud sync, the walk upload and the weather check now report a failure as a failure instead of passing on a zero, a success or a raw error. This release also carries the December work on Helix spending, the Claude goal and letting Neon sleep. No database migration is needed beyond `scripts/migrate_v11_helix_grant_budget.py` for the optional `helix_grant` budget. Android versionCode 42.
