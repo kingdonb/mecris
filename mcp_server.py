@@ -36,8 +36,8 @@ _LOG_FILE = os.getenv("MECRIS_LOG_FILE", "").strip() or os.path.join(
 )
 _LOG_DIR = os.path.dirname(os.path.abspath(_LOG_FILE))
 
-# Secrets that travel in URLs (Beeminder sends auth_token as a query parameter).
-_SECRET_QUERY_RE = _re.compile(r"\b(auth_token|access_token|api_key)=[^&\s'\"]*", _re.IGNORECASE)
+# Secrets that travel in URLs (Beeminder sends auth_token, OpenWeather sends appid).
+_SECRET_QUERY_RE = _re.compile(r"\b(auth_token|access_token|api_key|appid)=[^&\s'\"]*", _re.IGNORECASE)
 
 
 def redact_secrets(text: str) -> str:

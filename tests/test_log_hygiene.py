@@ -79,6 +79,15 @@ def test_auth_token_never_reaches_the_log(no_scraper_side_effect, caplog):
     assert "auth_token=" not in caplog.text
 
 
+@pytest.mark.parametrize("name", ["appid", "APPID", "auth_token", "access_token", "api_key"])
+def test_redact_secrets_covers_every_key_parameter(no_scraper_side_effect, name):
+    module = _fresh_import()
+    text = module.redact_secrets(f"401 for url: https://example.test/x?a=1&{name}={SECRET}&units=imperial")
+    assert SECRET not in text
+    assert f"[{name.lower()} redacted]" in text
+    assert text.endswith("&units=imperial")
+
+
 def test_test_session_points_the_log_at_a_temp_file():
     configured = os.environ.get("MECRIS_LOG_FILE")
     assert configured, "tests/conftest.py must set MECRIS_LOG_FILE"
