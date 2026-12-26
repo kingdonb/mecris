@@ -339,25 +339,23 @@ def _make_dashboard_html(lang_slug="ara-eng", num_ready=42, lp_id=99, csrf_meta=
 
 class TestGetReviewForecast:
 
-    def test_non_200_returns_empty(self):
-        """Returns default empty dict when dashboard returns non-200."""
+    def test_non_200_returns_none(self):
+        """A failed read is None, never a count of 0."""
         s = _fresh_scraper()
         s.client.get = AsyncMock(return_value=_make_mock_response(403, "Forbidden"))
 
         result = asyncio.run(s.get_review_forecast("ara-eng"))
 
-        assert result["today"] == 0
-        assert result["tomorrow"] == 0
-        assert result["next_7_days"] == 0
+        assert result is None
 
-    def test_no_dashboard_div_returns_empty(self):
-        """Returns empty dict when DashboardV5 div is absent."""
+    def test_no_dashboard_div_returns_none(self):
+        """Returns None when DashboardV5 div is absent."""
         s = _fresh_scraper()
         s.client.get = AsyncMock(return_value=_make_mock_response(200, "<html><body></body></html>"))
 
         result = asyncio.run(s.get_review_forecast("ara-eng"))
 
-        assert result["today"] == 0
+        assert result is None
 
     def test_found_pairing_returns_count(self):
         """Returns today count from matching language pairing."""
@@ -375,8 +373,8 @@ class TestGetReviewForecast:
         assert result["today"] == 2600
         assert result["points"] == 5000
 
-    def test_unmatched_lang_slug_returns_zero(self):
-        """Returns zeros when slug doesn't match any pairing."""
+    def test_unmatched_lang_slug_returns_none(self):
+        """Returns None when slug doesn't match any pairing."""
         s = _fresh_scraper()
         html = _make_dashboard_html(lang_slug="fra-eng", num_ready=99, lp_id=None)
 
@@ -384,16 +382,41 @@ class TestGetReviewForecast:
 
         result = asyncio.run(s.get_review_forecast("ara-eng"))
 
-        assert result["today"] == 0
+        assert result is None
 
-    def test_exception_returns_empty(self):
-        """Returns default empty dict when get raises an exception."""
+    def test_exception_returns_none(self):
+        """Returns None when get raises an exception."""
         s = _fresh_scraper()
         s.client.get = AsyncMock(side_effect=Exception("timeout"))
 
         result = asyncio.run(s.get_review_forecast("ara-eng"))
 
+        assert result is None
+
+    @pytest.mark.parametrize("num_ready", [None, "12", True, "absent"])
+    def test_unusable_count_returns_none(self, num_ready):
+        """A pairing without a whole-number count is a failed read."""
+        import json, html as html_mod
+        pair = {"slug": "ara-eng", "numReadyForReview": num_ready, "score": 1000}
+        if num_ready == "absent":
+            del pair["numReadyForReview"]
+        props = html_mod.escape(json.dumps({"languagePairings": [pair]}))
+        s = _fresh_scraper()
+        s.client.get = AsyncMock(return_value=_make_mock_response(
+            200, f'<div data-react-class="DashboardV5" data-react-props="{props}"></div>'))
+
+        assert asyncio.run(s.get_review_forecast("ara-eng")) is None
+
+    def test_real_zero_is_a_count(self):
+        """An empty review queue is a real 0, not a failure."""
+        s = _fresh_scraper()
+        s.client.get = AsyncMock(return_value=_make_mock_response(
+            200, _make_dashboard_html(num_ready=0, lp_id=None)))
+
+        result = asyncio.run(s.get_review_forecast("ara-eng"))
+
         assert result["today"] == 0
+        assert result["points"] == 1000
 
     def test_csrf_token_extracted_from_meta(self):
         """CSRF token is updated from dashboard meta tag."""
