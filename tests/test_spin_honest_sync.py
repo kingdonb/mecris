@@ -1,5 +1,5 @@
-"""The Spin service says when something did not happen, and strangers cannot keep the
-database busy. Live tests: they need the CI Spin service (tests/spin_e2e.py)."""
+"""The Spin service says when something did not happen, and refusal counts are capped.
+Live tests: they need the CI Spin service (tests/spin_e2e.py)."""
 import json
 import re
 

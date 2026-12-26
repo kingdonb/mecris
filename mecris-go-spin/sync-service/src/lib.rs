@@ -160,8 +160,8 @@ async fn handle_aggregate_status_get(req: Request) -> anyhow::Result<Response<St
     let lang_rows = conn.query("SELECT language_name, current_reviews, tomorrow_reviews, pump_multiplier::FLOAT8, daily_completions, beeminder_due_today FROM language_stats WHERE user_id = $1", &[ParameterValue::Str(uid.clone())]).await?.collect().await?;
     // A past vacation_mode_until is not a vacation: the comparison is made in SQL. A past
     // date is not sent either, because the app words its cards by whether one is there.
-    let user_rows = conn.query("SELECT CASE WHEN vacation_mode_until > now() THEN TO_CHAR(vacation_mode_until AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') END, phone_verified, COALESCE(vacation_mode_until > now(), FALSE) FROM users WHERE pocket_id_sub = $1", &[ParameterValue::Str(uid.clone())]).await?.collect().await?;
-    let (vaca, phone, vacation_active) = if !user_rows.is_empty() { (match &user_rows[0][0] { DbValue::Str(s) if !s.is_empty() => Some(s.clone()), _ => None }, db_to_bool(&user_rows[0][1]), db_to_bool(&user_rows[0][2])) } else { (None, false, false) };
+    let user_rows = conn.query("SELECT CASE WHEN vacation_mode_until > now() THEN TO_CHAR(vacation_mode_until AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') END, phone_verified FROM users WHERE pocket_id_sub = $1", &[ParameterValue::Str(uid.clone())]).await?.collect().await?;
+    let (vaca, phone) = if !user_rows.is_empty() { (match &user_rows[0][0] { DbValue::Str(s) if !s.is_empty() => Some(s.clone()), _ => None }, db_to_bool(&user_rows[0][1])) } else { (None, false) };
     let mut total_goals = 1; let mut goals_met = if walked { 1 } else { 0 };
     let (mut arabic_met, mut greek_met) = (false, false);
     let mut pace_rows: Vec<(String, i32, i32)> = Vec::new();
@@ -212,7 +212,7 @@ async fn handle_aggregate_status_get(req: Request) -> anyhow::Result<Response<St
     json_response(200, &build_aggregate(AggInput {
         walked, arabic_met, greek_met, goals_met, total_goals,
         budget_remaining, today_distance_miles, today_steps,
-        vacation_mode_until: vaca, vacation_active, phone_verified: phone,
+        vacation_mode_until: vaca, phone_verified: phone,
         // On both paths (#349): the phone's nag workers make the light call.
         pace: pace::pace_for_goals(&pace_rows, chrono::Utc::now()),
         full,
@@ -1668,8 +1668,6 @@ struct AggInput {
     today_distance_miles: f64,
     today_steps: i32,
     vacation_mode_until: Option<String>,
-    /// vacation_mode_until is after now (computed in SQL). A past date is not a vacation.
-    vacation_active: bool,
     phone_verified: bool,
     /// Review pace (#349), on the light call and the full one.
     pace: Vec<pace::Pace>,
@@ -1687,7 +1685,7 @@ fn build_aggregate(i: AggInput) -> AggResp {
         total_goals: i.total_goals,
         satisfied_count: i.goals_met,
         total_count: i.total_goals,
-        all_clear: i.vacation_active || i.goals_met >= i.total_goals,
+        all_clear: i.goals_met >= i.total_goals,
         components: Comp { walk: i.walked, arabic: i.arabic_met, greek: i.greek_met },
         budget_remaining: i.budget_remaining,
         today_distance_miles: i.today_distance_miles,
@@ -2307,7 +2305,7 @@ mod tests {
         AggInput {
             walked: true, arabic_met: false, greek_met: false, goals_met: 1, total_goals: 3,
             budget_remaining: 0.0, today_distance_miles: 1.42, today_steps: 4210,
-            vacation_mode_until: None, vacation_active: false, phone_verified: false,
+            vacation_mode_until: None, phone_verified: false,
             pace: pace::pace_for_goals(&[("ARABIC".into(), 42, 35), ("GREEK".into(), 0, 0)], now),
             full: full.then(|| FullStatus {
                 modalities: vec![
@@ -2392,19 +2390,15 @@ mod tests {
         assert!(!body.contains("UPDATE scheduler_election"), "GET /health must not write scheduler_election");
     }
 
+    /// A vacation pauses the walk reminder; it does not mark goals done (owner decision
+    /// 2026-12-25, .speckit/features/human-centric-notifications/specify.md).
     #[test]
-    fn test_aggregate_past_vacation_is_not_all_clear() {
+    fn test_vacation_does_not_mark_goals_done() {
         let mut input = contract_input(false);
-        input.vacation_mode_until = Some("2026-11-01 12:00:00+00".into());
-        input.vacation_active = false;
+        input.vacation_mode_until = Some("2099-11-20T12:00:00Z".into());
         let got = serde_json::to_value(build_aggregate(input)).unwrap();
-        assert_eq!(got["all_clear"], false, "an expired vacation does not clear the day");
-        assert_eq!(got["vacation_mode_until"], "2026-11-01 12:00:00+00", "the date is still reported");
-
-        let mut input = contract_input(false);
-        input.vacation_mode_until = Some("2026-11-20 12:00:00+00".into());
-        input.vacation_active = true;
-        assert_eq!(serde_json::to_value(build_aggregate(input)).unwrap()["all_clear"], true);
+        assert_eq!(got["all_clear"], false);
+        assert_eq!(got["vacation_mode_until"], "2099-11-20T12:00:00Z", "the date is still reported");
     }
 
     // --- burned_today baseline: yesterday's last reading (Python twin in lockstep) ---
