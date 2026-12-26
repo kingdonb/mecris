@@ -4,6 +4,10 @@ All notable changes to Mecris are documented here.
 
 ## [Unreleased]
 
+### Added
+
+- **`house_mcp.py`: five readings over MCP that cannot write.** A second, small server beside `mcp_server.py`, for a chat that should see the numbers and nothing else: recent usage, Groq status and month, Claude plan, and system health. Every database session is read-only. From the env file it takes only the database address and the user. Notes and process error texts are left out, a caller cannot ask for another user, and a database fault is reported as a fault, not as an empty reading. It speaks stdio, or HTTP on this computer with `--http PORT`. `mcp_server.py` and its tools are unchanged.
+
 ### Fixed
 
 - **The Python server no longer turns a failed Clozemaster read into 0 reviews.** When the dashboard cannot be loaded, or has no usable count for a language, that language is skipped: nothing is pushed to Beeminder or stored, and the last known count stays. A real 0 is still pushed. The cloud sync has done this since 0.3.1.

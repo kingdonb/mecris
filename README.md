@@ -130,6 +130,7 @@ See [docs/PI_HARNESS_ROADMAP.md](docs/PI_HARNESS_ROADMAP.md) for the parity matr
 
 **Entry points:**
 - `mcp_server.py --stdio`: MCP over stdio, plus the scheduler and the HTTP bridge. Used by Claude Code and Gemini CLI.
+- `house_mcp.py`: five read-only readings over MCP (usage, Groq, Claude plan, system health), over stdio or with `--http PORT`. For a chat that should look and not touch.
 - `mcp_stdio_server.py`: the stdio entry point that Pi and `py_harness` launch.
 
 **HTTP bridge** (loopback only, port 8080; `MECRIS_BRIDGE_HOST` changes the interface). It mirrors part of the cloud hub's API so clients can use either hub:
