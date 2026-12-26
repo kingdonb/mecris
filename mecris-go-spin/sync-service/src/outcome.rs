@@ -98,6 +98,17 @@ pub const BURNED_INTERNAL_KEY: &str = "test-internal-key";
 /// scripts/verify_spin_deploy.sh marks its wrong-key probe with this prefix. Not a secret.
 pub const VERIFY_PROBE_PREFIX: &str = "verify-probe-";
 
+/// Refusals written to the database per New York day, endpoint and reason. Later ones are
+/// only logged, so a stored count of 3 reads as "3 or more".
+pub const REFUSAL_WRITES_PER_DAY: u32 = 3;
+
+/// The key-value entry `"<day> <n>"` after one more refusal, or None once the day's
+/// writes are used up. An entry from another day, or one that does not parse, starts over.
+pub fn next_refusal_entry(stored: Option<&str>, day: &str) -> Option<String> {
+    let used = stored.and_then(|s| s.split_once(' ')).filter(|(d, _)| *d == day).and_then(|(_, n)| n.parse::<u32>().ok()).unwrap_or(0);
+    (used < REFUSAL_WRITES_PER_DAY).then(|| format!("{day} {}", used + 1))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal { NoKey, BadKey, BurnedKey, Probe, BadSignature }
 
@@ -157,6 +168,19 @@ mod tests {
         assert_eq!(reminder_text(&ReminderOutcome::Sent), "sent 1");
         assert_eq!(reminder_text(&ReminderOutcome::SendFailed), "send failed");
         assert_eq!(reminder_text(&ReminderOutcome::Error), "error");
+    }
+
+    #[test]
+    fn refusal_writes_stop_for_the_day_and_start_over_the_next() {
+        let mut entry: Option<String> = None;
+        let mut writes = 0;
+        for _ in 0..50 {
+            if let Some(next) = next_refusal_entry(entry.as_deref(), "2026-12-25") { entry = Some(next); writes += 1; }
+        }
+        assert_eq!(writes, REFUSAL_WRITES_PER_DAY);
+        assert_eq!(entry.as_deref(), Some("2026-12-25 3"));
+        assert_eq!(next_refusal_entry(entry.as_deref(), "2026-12-26").as_deref(), Some("2026-12-26 1"));
+        assert_eq!(next_refusal_entry(Some("junk"), "2026-12-26").as_deref(), Some("2026-12-26 1"));
     }
 
     #[test]

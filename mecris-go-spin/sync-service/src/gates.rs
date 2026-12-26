@@ -227,10 +227,35 @@ pub fn verification_allowed(last_age_secs: Option<i64>, sent_today: i64) -> bool
     !recent && sent_today < VERIFICATION_MAX_PER_DAY
 }
 
+/// The end of a vacation as the profile form sends it, in epoch seconds. Ok(None) for a
+/// blank field (no vacation). A plain date runs to the end of that New York day. RFC 3339
+/// and the Postgres text form that older versions returned are accepted as they are.
+pub fn parse_vacation_until(text: &str) -> Result<Option<i64>, ()> {
+    use chrono::{DateTime, NaiveDate, TimeZone};
+    let t = text.trim();
+    if t.is_empty() { return Ok(None); }
+    if let Ok(day) = NaiveDate::parse_from_str(t, "%Y-%m-%d") {
+        let next = day.succ_opt().and_then(|d| d.and_hms_opt(0, 0, 0)).ok_or(())?;
+        return NY.from_local_datetime(&next).earliest().map(|d| Some(d.timestamp())).ok_or(());
+    }
+    DateTime::parse_from_rfc3339(t).or_else(|_| DateTime::parse_from_str(t, "%Y-%m-%d %H:%M:%S%.f%#z")).map(|d| Some(d.timestamp())).map_err(|_| ())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    #[test]
+    fn vacation_until_accepts_what_the_phone_can_send() {
+        let end = Utc.with_ymd_and_hms(2026, 12, 31, 5, 0, 0).unwrap().timestamp();
+        for t in ["2026-12-30", " 2026-12-30 ", "2026-12-31T05:00:00Z", "2026-12-31T00:00:00-05:00", "2026-12-31 05:00:00+00", "2026-12-31 05:00:00.25+00"] {
+            assert_eq!(parse_vacation_until(t), Ok(Some(end)), "{t}");
+        }
+        assert_eq!(parse_vacation_until("2026-07-01"), Ok(Some(Utc.with_ymd_and_hms(2026, 7, 2, 4, 0, 0).unwrap().timestamp())), "summer time");
+        assert_eq!(parse_vacation_until("  "), Ok(None));
+        for t in ["next week", "2026-13-01", "12/30/2026", "2026-12-30 05:00"] { assert_eq!(parse_vacation_until(t), Err(()), "{t}"); }
+    }
     use serde_json::Value;
 
     const CASES: &str = include_str!("../../../contracts/nag_damping_cases.json");

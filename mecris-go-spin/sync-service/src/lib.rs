@@ -19,10 +19,16 @@ mod gates;
 mod outcome;
 mod pace;
 mod pulse;
+mod scrape;
 mod solar;
 
 use gates::Verdict;
 use outcome::{ReminderOutcome, SyncOutcome};
+
+/// Present means yes, unless it is spelled out as 0 or false: a typo must not send for real.
+fn is_dry_run(query: Option<&str>) -> bool {
+    query_param(query, "dry_run").is_some_and(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false"))
+}
 
 fn query_param(query: Option<&str>, key: &str) -> Option<String> {
     parse_form(query?).into_iter().find(|(k, _)| k == key).map(|(_, v)| v)
@@ -44,12 +50,28 @@ async fn db_url() -> anyhow::Result<String> {
 }
 
 /// Count a refused caller: one row per New York day, endpoint and reason, so scanners
-/// cannot grow the table. Best-effort: a missing table or DB never changes the answer.
+/// cannot grow the table. The key-value store limits how many refusals a day reach the
+/// database (outcome::REFUSAL_WRITES_PER_DAY). Best-effort: no store, table or database
+/// ever changes the answer, and without the store the refusal is only logged.
 async fn record_refusal(endpoint: &'static str, reason: outcome::Refusal) {
     println!("internal: refused {} ({})", endpoint, reason.code());
+    if !refusal_write_allowed(endpoint, reason).await { return; }
     let Ok(db) = db_url().await else { return };
     let Ok(conn) = Connection::open(&db).await else { return };
     let _ = conn.execute("INSERT INTO internal_refusals (day, endpoint, reason, count, last_at) VALUES ((now() AT TIME ZONE 'America/New_York')::DATE, $1, $2, 1, now()) ON CONFLICT (day, endpoint, reason) DO UPDATE SET count = internal_refusals.count + 1, last_at = EXCLUDED.last_at", &[ParameterValue::Str(endpoint.to_string()), ParameterValue::Str(reason.code().to_string())]).await;
+}
+
+/// Takes one of the day's writes for this endpoint and reason, before the database opens.
+async fn refusal_write_allowed(endpoint: &str, reason: outcome::Refusal) -> bool {
+    let Ok(store) = spin_sdk::key_value::Store::open_default().await else { return false };
+    let key = format!("refusals/{}/{}", endpoint, reason.code());
+    let Ok(stored) = store.get(&key).await else { return false };
+    let stored = stored.and_then(|b| String::from_utf8(b).ok());
+    let day = chrono::Utc::now().with_timezone(&gates::NY).format("%Y-%m-%d").to_string();
+    match outcome::next_refusal_entry(stored.as_deref(), &day) {
+        Some(entry) => store.set(&key, entry.as_bytes()).await.is_ok(),
+        None => false,
+    }
 }
 
 async fn refuse_internal(endpoint: &'static str, reason: outcome::Refusal) -> anyhow::Result<Response<String>> {
@@ -136,8 +158,9 @@ async fn handle_aggregate_status_get(req: Request) -> anyhow::Result<Response<St
     let walk_rs = conn.query("SELECT COUNT(*) FROM walk_inferences WHERE (start_time::TIMESTAMPTZ AT TIME ZONE 'America/New_York')::DATE = (CURRENT_TIMESTAMP AT TIME ZONE 'America/New_York')::DATE AND CAST(step_count AS INTEGER) >= 2000 AND user_id = $1", &[ParameterValue::Str(uid.clone())]).await?.collect().await?;
     let walked = !walk_rs.is_empty() && (db_to_i32(&walk_rs[0][0]) > 0);
     let lang_rows = conn.query("SELECT language_name, current_reviews, tomorrow_reviews, pump_multiplier::FLOAT8, daily_completions, beeminder_due_today FROM language_stats WHERE user_id = $1", &[ParameterValue::Str(uid.clone())]).await?.collect().await?;
-    // A past vacation_mode_until is not a vacation: the comparison is made in SQL.
-    let user_rows = conn.query("SELECT vacation_mode_until::TEXT, phone_verified, COALESCE(vacation_mode_until > now(), FALSE) FROM users WHERE pocket_id_sub = $1", &[ParameterValue::Str(uid.clone())]).await?.collect().await?;
+    // A past vacation_mode_until is not a vacation: the comparison is made in SQL. A past
+    // date is not sent either, because the app words its cards by whether one is there.
+    let user_rows = conn.query("SELECT CASE WHEN vacation_mode_until > now() THEN TO_CHAR(vacation_mode_until AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') END, phone_verified, COALESCE(vacation_mode_until > now(), FALSE) FROM users WHERE pocket_id_sub = $1", &[ParameterValue::Str(uid.clone())]).await?.collect().await?;
     let (vaca, phone, vacation_active) = if !user_rows.is_empty() { (match &user_rows[0][0] { DbValue::Str(s) if !s.is_empty() => Some(s.clone()), _ => None }, db_to_bool(&user_rows[0][1]), db_to_bool(&user_rows[0][2])) } else { (None, false, false) };
     let mut total_goals = 1; let mut goals_met = if walked { 1 } else { 0 };
     let (mut arabic_met, mut greek_met) = (false, false);
@@ -407,8 +430,14 @@ fn same_phone_number(stored: Option<&str>, requested: &str) -> bool {
 async fn handle_profile_post(req: Request) -> anyhow::Result<Response<String>> {
     let uid = match extract_user_id(req.headers().get("authorization")).await { Some(id) => id, None => return Ok(text_response(401, "Unauthorized")?) };
     let body = req.into_body().collect().await.map_err(|e| anyhow::anyhow!("Body: {:?}", e))?.to_bytes();
-    #[derive(Deserialize)] struct ProfReq { phone_number: Option<String>, beeminder_user: Option<String>, latitude: Option<f64>, longitude: Option<f64>, vacation_mode: Option<bool>, autonomous_sync_enabled: Option<bool>, notification_prefs: Option<serde_json::Value> }
+    #[derive(Deserialize)] struct ProfReq { phone_number: Option<String>, beeminder_user: Option<String>, latitude: Option<f64>, longitude: Option<f64>, vacation_mode: Option<bool>, vacation_mode_until: Option<String>, autonomous_sync_enabled: Option<bool>, notification_prefs: Option<serde_json::Value> }
     let pr: ProfReq = serde_json::from_slice(&body)?;
+    // Checked before anything is saved, so a date nobody can read never half-saves a profile.
+    let vacation_until = match pr.vacation_mode_until.as_deref().map(gates::parse_vacation_until) {
+        Some(Err(())) => return status_json(400, "error", "Vacation date not understood; use YYYY-MM-DD"),
+        Some(Ok(v)) => Some(v),
+        None => None,
+    };
     let db = match variables::get("db_url").await { Ok(v) if !v.is_empty() => v, _ => variables::get("neon_db_url").await? };
     let conn = Connection::open(&db).await?;
     if let Some(p) = &pr.phone_number {
@@ -427,10 +456,15 @@ async fn handle_profile_post(req: Request) -> anyhow::Result<Response<String>> {
             conn.execute("DELETE FROM phone_verifications WHERE user_id = $1", &[ParameterValue::Str(uid.clone())]).await?;
         }
     }
-    if let Some(bu) = &pr.beeminder_user { let enc = encrypt_token(bu).await?; conn.execute("UPDATE users SET beeminder_user_encrypted = $1 WHERE pocket_id_sub = $2", &[ParameterValue::Str(enc), ParameterValue::Str(uid.clone())]).await?; }
+    // The app sends "" for a box that never loaded. Storing it would break every Beeminder URL.
+    if let Some(bu) = pr.beeminder_user.as_ref().filter(|b| !b.trim().is_empty()) { let enc = encrypt_token(bu).await?; conn.execute("UPDATE users SET beeminder_user_encrypted = $1 WHERE pocket_id_sub = $2", &[ParameterValue::Str(enc), ParameterValue::Str(uid.clone())]).await?; }
     if let Some(lat) = pr.latitude { conn.execute("UPDATE users SET location_lat = $1 WHERE pocket_id_sub = $2", &[ParameterValue::Floating64(lat), ParameterValue::Str(uid.clone())]).await?; }
     if let Some(lon) = pr.longitude { conn.execute("UPDATE users SET location_lon = $1 WHERE pocket_id_sub = $2", &[ParameterValue::Floating64(lon), ParameterValue::Str(uid.clone())]).await?; }
-    if let Some(vac) = pr.vacation_mode { if !vac { conn.execute("UPDATE users SET vacation_mode_until = NULL WHERE pocket_id_sub = $1", &[ParameterValue::Str(uid.clone())]).await?; } else { conn.execute("UPDATE users SET vacation_mode_until = now() + interval '1 day' WHERE pocket_id_sub = $1", &[ParameterValue::Str(uid.clone())]).await?; } }
+    if let Some(until) = vacation_until {
+        // Epoch seconds: Spin's driver refuses a text parameter cast to TIMESTAMPTZ.
+        let v = until.map(ParameterValue::Int64).unwrap_or(ParameterValue::DbNull);
+        conn.execute("UPDATE users SET vacation_mode_until = to_timestamp($1::BIGINT) WHERE pocket_id_sub = $2", &[v, ParameterValue::Str(uid.clone())]).await?;
+    } else if let Some(vac) = pr.vacation_mode { if !vac { conn.execute("UPDATE users SET vacation_mode_until = NULL WHERE pocket_id_sub = $1", &[ParameterValue::Str(uid.clone())]).await?; } else { conn.execute("UPDATE users SET vacation_mode_until = now() + interval '1 day' WHERE pocket_id_sub = $1", &[ParameterValue::Str(uid.clone())]).await?; } }
     if let Some(sync) = pr.autonomous_sync_enabled { conn.execute("UPDATE users SET autonomous_sync_enabled = $1 WHERE pocket_id_sub = $2", &[ParameterValue::Boolean(sync), ParameterValue::Str(uid.clone())]).await?; }
     if let Some(pref) = &pr.notification_prefs { conn.execute("UPDATE users SET notification_prefs = $1::JSONB WHERE pocket_id_sub = $2", &[ParameterValue::Str(serde_json::to_string(pref)?), ParameterValue::Str(uid.clone())]).await?; }
     json_response(200, &StatusResponse { status: "success".to_string(), message: "Profile updated".to_string() })
@@ -440,7 +474,7 @@ async fn handle_profile_get(req: Request) -> anyhow::Result<Response<String>> {
     let uid = match extract_user_id(req.headers().get("authorization")).await { Some(id) => id, None => return Ok(text_response(401, "Unauthorized")?) };
     let db = match variables::get("db_url").await { Ok(v) if !v.is_empty() => v, _ => variables::get("neon_db_url").await? };
     let conn = Connection::open(&db).await?;
-    let rs = conn.query("SELECT phone_number_encrypted, beeminder_user_encrypted, location_lat, location_lon, vacation_mode_until::TEXT, autonomous_sync_enabled FROM users WHERE pocket_id_sub = $1", &[ParameterValue::Str(uid.clone())]).await?.collect().await?;
+    let rs = conn.query("SELECT phone_number_encrypted, beeminder_user_encrypted, location_lat, location_lon, TO_CHAR(vacation_mode_until AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), autonomous_sync_enabled FROM users WHERE pocket_id_sub = $1", &[ParameterValue::Str(uid.clone())]).await?.collect().await?;
     if rs.is_empty() { return Ok(text_response(404, "User not found")?); }
     #[derive(Serialize)] struct ProfResp { phone_number: Option<String>, beeminder_user: Option<String>, latitude: Option<f64>, longitude: Option<f64>, vacation_mode_until: Option<String>, autonomous_sync_enabled: bool }
     let r = &rs[0];
@@ -452,8 +486,12 @@ async fn handle_profile_get(req: Request) -> anyhow::Result<Response<String>> {
 async fn handle_cloud_sync(req: Request) -> anyhow::Result<Response<String>> {
     let uid = match extract_user_id(req.headers().get("authorization")).await { Some(id) => id, None => return Ok(text_response(401, "Unauthorized")?) };
     let db = match variables::get("db_url").await { Ok(v) if !v.is_empty() => v, _ => variables::get("neon_db_url").await? };
-    let _ = run_clozemaster_scraper(&db, &uid).await;
-    json_response(200, &StatusResponse { status: "success".to_string(), message: "Sync initiated".to_string() })
+    if run_clozemaster_scraper(&db, &uid).await.is_err() {
+        // `detail` is what the web dashboard shows. Never the error text itself.
+        let text = "The sync did not finish; the last known numbers were kept";
+        return json_response(502, &serde_json::json!({"status": "error", "message": text, "detail": text}));
+    }
+    json_response(200, &StatusResponse { status: "success".to_string(), message: "Sync complete".to_string() })
 }
 
 /// `dry_run` promises that GET /internal/trigger-reminders?dry_run=1 sends and writes
@@ -704,14 +742,19 @@ async fn handle_walks_post(req: Request) -> anyhow::Result<Response<String>> {
     let prev = conn.query("SELECT distance_meters FROM walk_inferences WHERE user_id = $1 AND start_time = $2", &[ParameterValue::Str(uid.clone()), ParameterValue::Str(walk.start_time.clone())]).await?.collect().await?;
     let prev_dist: f64 = if !prev.is_empty() { match &prev[0][0] { DbValue::Str(s) => s.parse().unwrap_or(0.0), _ => 0.0 } } else { 0.0 };
     let delta = walk.distance_meters - prev_dist;
-    conn.execute("INSERT INTO walk_inferences (user_id, start_time, end_time, step_count, distance_meters, distance_source, confidence_score, gps_route_points) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (user_id, start_time) DO UPDATE SET end_time = EXCLUDED.end_time, step_count = EXCLUDED.step_count, distance_meters = EXCLUDED.distance_meters, distance_source = EXCLUDED.distance_source, confidence_score = EXCLUDED.confidence_score, gps_route_points = EXCLUDED.gps_route_points", &[ParameterValue::Str(uid.clone()), ParameterValue::Str(walk.start_time.clone()), ParameterValue::Str(walk.end_time.clone()), ParameterValue::Str(walk.step_count.to_string()), ParameterValue::Str(walk.distance_meters.to_string()), ParameterValue::Str(walk.distance_source.clone()), ParameterValue::Str(walk.confidence_score.to_string()), ParameterValue::Str(walk.gps_route_points.to_string())]).await?;
-    let token = conn.query("SELECT beeminder_goal FROM users WHERE pocket_id_sub = $1", &[ParameterValue::Str(uid.clone())]).await?.collect().await?;
-    if !token.is_empty() && delta > 200.0 {
-        let goal = match &token[0][0] { DbValue::Str(s) if !s.is_empty() => s.clone(), _ => "bike".to_string() };
+    let goal_rs = conn.query("SELECT beeminder_goal FROM users WHERE pocket_id_sub = $1", &[ParameterValue::Str(uid.clone())]).await?.collect().await?;
+    // Push first. The stored distance is what the next upload is compared with, so it only
+    // moves once Beeminder has the walk: after a failed push the phone's retry still counts.
+    let mut push_failed = false;
+    if !goal_rs.is_empty() && delta > 200.0 {
+        let goal = match &goal_rs[0][0] { DbValue::Str(s) if !s.is_empty() => s.clone(), _ => "bike".to_string() };
         let miles = ((walk.distance_meters / 1609.34) * 1000.0).round() / 1000.0;
         let requestid = format!("{}-{}-{}-{}", uid, goal, walk.start_time, walk.distance_meters);
-        let _ = push_to_beeminder_idempotent(&uid, &goal, miles, "Synced via Spin (Cumulative)", &requestid, &conn).await;
+        push_failed = push_to_beeminder_idempotent(&uid, &goal, miles, "Synced via Spin (Cumulative)", &requestid, &conn).await == Err(PushError::Retry);
     }
+    let stored_distance = if push_failed { prev_dist } else { walk.distance_meters };
+    conn.execute("INSERT INTO walk_inferences (user_id, start_time, end_time, step_count, distance_meters, distance_source, confidence_score, gps_route_points) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (user_id, start_time) DO UPDATE SET end_time = EXCLUDED.end_time, step_count = EXCLUDED.step_count, distance_meters = EXCLUDED.distance_meters, distance_source = EXCLUDED.distance_source, confidence_score = EXCLUDED.confidence_score, gps_route_points = EXCLUDED.gps_route_points", &[ParameterValue::Str(uid.clone()), ParameterValue::Str(walk.start_time.clone()), ParameterValue::Str(walk.end_time.clone()), ParameterValue::Str(walk.step_count.to_string()), ParameterValue::Str(stored_distance.to_string()), ParameterValue::Str(walk.distance_source.clone()), ParameterValue::Str(walk.confidence_score.to_string()), ParameterValue::Str(walk.gps_route_points.to_string())]).await?;
+    if push_failed { return status_json(502, "error", "Beeminder did not take the walk; it will be sent again"); }
     json_response(201, &StatusResponse { status: "success".to_string(), message: "Walk ingested".to_string() })
 }
 
@@ -833,7 +876,7 @@ async fn record_cron_outcome(conn: &Connection, uid: &str, job: &str, text: &str
 /// gates.rs stand down while the phone is alive, damp across channels and cap per New York
 /// day. `?dry_run=1` reports each user's inputs and verdict and sends and writes nothing.
 async fn handle_trigger_reminders(req: Request) -> anyhow::Result<Response<String>> {
-    let dry_run = matches!(query_param(req.uri().query(), "dry_run").as_deref(), Some("1") | Some("true"));
+    let dry_run = is_dry_run(req.uri().query());
     let standdown = gates::standdown_minutes_from_var(&variables::get("reminder_standdown_minutes").await.unwrap_or_default());
     let conn = Connection::open(&db_url().await?).await?;
     let now = chrono::Utc::now();
@@ -898,7 +941,8 @@ async fn handle_trigger_reminders(req: Request) -> anyhow::Result<Response<Strin
 /// Cloud-owned periodic language sync (cron key only). Scrapes Clozemaster for each
 /// consenting user whose language_stats are FAILOVER_FRESH_MINUTES old or older, else
 /// stands down as 'fresh N m'. Every user's outcome lands in scheduler_election.
-async fn handle_failover_sync(_req: Request) -> anyhow::Result<Response<String>> {
+async fn handle_failover_sync(req: Request) -> anyhow::Result<Response<String>> {
+    if is_dry_run(req.uri().query()) { return text_response(400, "failover-sync has no dry run"); }
     let db = db_url().await?;
     let conn = Connection::open(&db).await?;
     let now = chrono::Utc::now();
@@ -942,16 +986,20 @@ async fn handle_request_phone_verification_post(req: Request) -> anyhow::Result<
     if !gates::verification_allowed(last_age, today) {
         return status_json(429, "error", "Too many verification requests; try again later");
     }
-    // Bind the number: store the requested number on the caller's own row, unverified, so
-    // confirm verifies exactly the number that received the code.
     let enc = match encrypt_token(&phone).await { Ok(e) => e, Err(_) => return status_json(500, "error", "The number could not be stored") };
-    let bound = conn.execute("UPDATE users SET phone_number_encrypted = $1, phone_verified = FALSE WHERE pocket_id_sub = $2", &[ParameterValue::Str(enc), ParameterValue::Str(uid.clone())]).await?;
-    if bound == 0 { return status_json(404, "error", "User not found"); }
+    let known = conn.query("SELECT 1 FROM users WHERE pocket_id_sub = $1", &[ParameterValue::Str(uid.clone())]).await?.collect().await?;
+    if known.is_empty() { return status_json(404, "error", "User not found"); }
     let mut rb = [0u8; 4]; getrandom::fill(&mut rb).map_err(|e| anyhow::anyhow!("getrandom: {}", e))?;
     let code = format!("{:06}", (u32::from_be_bytes(rb) % 1000000));
     let hash = hex::encode(Sha256::digest(code.as_bytes()));
+    // Take the slot before sending. A code lives 15 minutes, so one with more than 14 left is
+    // under a minute old: requests that arrive together update no row and stop here.
     // The expiry is computed in SQL: Spin's driver refuses a text parameter cast to TIMESTAMPTZ.
-    conn.execute("INSERT INTO phone_verifications (user_id, code_hash, expires_at) VALUES ($1, $2, now() + interval '15 minutes') ON CONFLICT (user_id) DO UPDATE SET code_hash = EXCLUDED.code_hash, expires_at = EXCLUDED.expires_at, attempts = 0", &[ParameterValue::Str(uid.clone()), ParameterValue::Str(hash)]).await?;
+    let reserved = conn.execute("INSERT INTO phone_verifications (user_id, code_hash, expires_at) VALUES ($1, $2, now() + interval '15 minutes') ON CONFLICT (user_id) DO UPDATE SET code_hash = EXCLUDED.code_hash, expires_at = EXCLUDED.expires_at, attempts = 0 WHERE phone_verifications.expires_at <= now() + interval '14 minutes'", &[ParameterValue::Str(uid.clone()), ParameterValue::Str(hash)]).await?;
+    if reserved == 0 { return status_json(429, "error", "Too many verification requests; try again later"); }
+    // Bind the number: store the requested number on the caller's own row, unverified, so
+    // confirm verifies exactly the number that received the code.
+    conn.execute("UPDATE users SET phone_number_encrypted = $1, phone_verified = FALSE WHERE pocket_id_sub = $2", &[ParameterValue::Str(enc), ParameterValue::Str(uid.clone())]).await?;
     let sent: Result<events::SendReceipt, String> = match load_twilio_cfg().await {
         Ok(cfg) => send_twilio_whatsapp_template(&cfg.sid, &cfg.tok, &cfg.from, &phone, &cfg.template, &verification_variables(&code)).await.map_err(|e| e.to_string()),
         Err(code) => Err(code.to_string()),
@@ -1050,6 +1098,9 @@ fn is_walk_ack(form: &[(String, String)]) -> bool {
     form_value(form, "Body").map(|b| b.split(|c: char| !c.is_alphanumeric()).any(|w| w.eq_ignore_ascii_case("yes"))).unwrap_or(false)
 }
 
+/// Largest body the Twilio routes read before checking the signature.
+const TWILIO_BODY_MAX: usize = 64 * 1024;
+
 /// The body of a request Twilio signed, or the 403 to answer. Twilio signs the exact URL
 /// it was given (in its console, or as StatusCallback): the `url_var` Spin variable when
 /// set, else the URL Spin saw. Fails closed without an auth token or a URL, and counts
@@ -1059,9 +1110,10 @@ async fn twilio_verified_body(req: Request, url_var: &str, endpoint: &'static st
     let url = if configured_url.is_empty() { req.headers().get("spin-full-url").and_then(|v| v.to_str().ok()).unwrap_or("").to_string() } else { configured_url };
     let signature = req.headers().get("x-twilio-signature").and_then(|v| v.to_str().ok()).map(|s| s.to_string());
     let tok = match variables::get("twilio_auth_token_encrypted").await { Ok(enc) if !enc.is_empty() => decrypt_token(&enc).await.unwrap_or_default(), _ => String::new() };
-    let body = req.into_body().collect().await.map_err(|_| anyhow::anyhow!("body"))?.to_bytes();
+    // Twilio's callbacks are small forms. Anything larger is refused unread and unparsed.
+    let body = http_body_util::Limited::new(req.into_body(), TWILIO_BODY_MAX).collect().await.map(|b| b.to_bytes()).unwrap_or_default();
     let body_str = std::str::from_utf8(&body).unwrap_or("");
-    if !twilio_signature_ok(&tok, &url, body_str, signature.as_deref()) {
+    if body_str.is_empty() || !twilio_signature_ok(&tok, &url, body_str, signature.as_deref()) {
         println!("{}: rejected request (signature_present={})", endpoint, signature.is_some());
         record_refusal(endpoint, outcome::Refusal::BadSignature).await;
         return Ok(Err(text_response(403, "Forbidden")?));
@@ -1086,12 +1138,16 @@ async fn handle_twilio_webhook_post(req: Request) -> anyhow::Result<Response<Str
             let clean = |s: &str| s.chars().filter(|c| c.is_digit(10)).collect::<String>();
             if !ph.is_empty() && clean(&ph) == clean(&from_num) {
                 matched = true;
+                // 'ack_failed', not 'failed': the reminder gates count 'failed' rows as nags.
+                let mut status = "received";
                 if ack {
-                    let requestid = format!("{}-{}-{}-sms", uid, goal, chrono::Utc::now().format("%Y-%m-%d"));
-                    let _ = push_to_beeminder_idempotent(&uid, &goal, 1.0, "Walk logged via SMS", &requestid, &conn).await;
+                    // The New York day. The suffix differs from the older '-sms' ids, whose
+                    // date was UTC and so could already hold tomorrow's.
+                    let requestid = format!("{}-{}-{}-yes", uid, goal, chrono::Utc::now().with_timezone(&gates::NY).format("%Y-%m-%d"));
+                    if push_to_beeminder_idempotent(&uid, &goal, 1.0, "Walk logged via SMS", &requestid, &conn).await.is_err() { status = "ack_failed"; }
                 }
                 let ty = if ack { "walk_ack" } else { "inbound" };
-                let _ = conn.execute("INSERT INTO message_log (date, user_id, type, sent_at, status, channel) VALUES ((now() AT TIME ZONE 'America/New_York')::DATE, $1, $2, CURRENT_TIMESTAMP, 'received', $3)", &[ParameterValue::Str(uid), ParameterValue::Str(ty.to_string()), ParameterValue::Str(channel.clone())]).await;
+                let _ = conn.execute("INSERT INTO message_log (date, user_id, type, sent_at, status, channel) VALUES ((now() AT TIME ZONE 'America/New_York')::DATE, $1, $2, CURRENT_TIMESTAMP, $4, $3)", &[ParameterValue::Str(uid), ParameterValue::Str(ty.to_string()), ParameterValue::Str(channel.clone()), ParameterValue::Str(status.to_string())]).await;
             }
         }
     }
@@ -1127,25 +1183,31 @@ async fn handle_twilio_status_post(req: Request) -> anyhow::Result<Response<Stri
     text_response(200, "")
 }
 
-// Parse reviewForecast array to extract tomorrow and next_7_days values
-fn parse_review_forecast(forecast: &serde_json::Value) -> (i32, i32) {
-    let parse = |v: &serde_json::Value| v.get("count").and_then(|v| v.as_i64()).unwrap_or_else(|| v.as_i64().unwrap_or(0)) as i32;
-    let empty_vec = vec![];
-    let f = forecast.as_array().unwrap_or(&empty_vec);
-    if f.is_empty() {
-        return (0, 0);
-    }
-    let tom = parse(&f[0]);
-    let n7 = f.iter().take(7).map(parse).sum();
-    (tom, n7)
+/// (tomorrow, next 7 days) for one language. None on any failure: the count is still good
+/// without a forecast, so this never stops the sync.
+async fn fetch_forecast(lp_id: i64, slug_name: &str, ua: &str, sess: &str, csrf: &str) -> Option<(i32, i32)> {
+    let req = Request::builder().method(Method::GET).uri(format!("https://www.clozemaster.com/api/v1/lp/{}/more-stats", lp_id))
+        .header("User-Agent", ua)
+        .header("Cookie", sess)
+        .header("X-CSRF-Token", csrf)
+        .header("X-Requested-With", "XMLHttpRequest")
+        .header("Accept", "*/*")
+        .header("Referer", format!("https://www.clozemaster.com/l/{}", slug_name))
+        .header("Time-Zone-Offset-Hours", "-4")
+        .header("sec-ch-ua-platform", "\"macOS\"")
+        .header("sec-ch-ua", "\"Chromium\";v=\"146\", \"Not-A.Brand\";v=\"24\", \"Google Chrome\";v=\"146\"")
+        .header("sec-ch-ua-mobile", "?0")
+        .body(String::new()).ok()?;
+    let res = spin_sdk::http::send(req).await.ok()?;
+    let status = res.status().as_u16();
+    let bytes = res.into_body().collect().await.ok()?.to_bytes();
+    scrape::forecast(status, std::str::from_utf8(&bytes).ok()?)
 }
 
-/// The dashboard's `data-react-props` attribute, HTML-unescaped and parsed as JSON.
-fn decode_react_props(html: &str) -> anyhow::Result<serde_json::Value> {
-    let escaped = regex::Regex::new(r#"data-react-props="([^"]*)""#)?.captures(html).and_then(|cap| cap.get(1)).map(|m| m.as_str()).ok_or_else(|| anyhow::anyhow!("Props"))?;
-    Ok(serde_json::from_str(&html_escape::decode_html_entities(escaped))?)
-}
-
+/// Read Clozemaster, store what was read and push the Arabic count to Beeminder.
+/// What could not be read is neither stored nor pushed: the last known value stays. Any
+/// such gap, or a failed push, makes the run an error after every language had its turn,
+/// so the cron outcome says "scrape failed" and the next run tries again.
 async fn run_clozemaster_scraper(db: &str, uid: &str) -> anyhow::Result<()> {
     let conn = Connection::open(db).await?;
     let rs = conn.query("SELECT clozemaster_email_encrypted, clozemaster_password_encrypted FROM users WHERE pocket_id_sub = $1", &[ParameterValue::Str(uid.to_string())]).await?.collect().await?;
@@ -1163,13 +1225,16 @@ async fn run_clozemaster_scraper(db: &str, uid: &str) -> anyhow::Result<()> {
     let mut res = spin_sdk::http::send(Request::builder().method(Method::GET).uri("https://www.clozemaster.com/dashboard").header("User-Agent", ua).header("Cookie", &sess).body(String::new())?).await?;
     if res.status().as_u16() == 302 { if let Some(loc) = res.headers().get("location").and_then(|v| v.to_str().ok()) { let url = if loc.starts_with('/') { format!("https://www.clozemaster.com{}", loc) } else { loc.to_string() }; res = spin_sdk::http::send(Request::builder().method(Method::GET).uri(url).header("User-Agent", ua).header("Cookie", &sess).body(String::new())?).await?; } }
     let body = String::from_utf8(res.into_body().collect().await.map_err(|_| anyhow::anyhow!("body"))?.to_bytes().to_vec())?;
-    let props = decode_react_props(&body)?;
+    let props = scrape::dashboard_props(&body)?;
     let fresh_csrf = regex::Regex::new(r#"<meta name="csrf-token" content="([^"]*)""#)?.captures(&body).and_then(|cap| cap.get(1)).map(|m| m.as_str()).unwrap_or(csrf);
+    let mut problems: Vec<String> = Vec::new();
+    let mut saw_arabic = false;
     if let Some(pairings) = props.get("languagePairings").and_then(|l| l.as_array()) {
         for p in pairings {
             let id = p.get("id").and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))).unwrap_or(0);
             let slug_name = p.get("slug").and_then(|v| v.as_str()).unwrap_or("UNKNOWN").to_string();
-            let cur = p.get("numReadyForReview").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            saw_arabic |= slug_name == "ara-eng";
+            let Some(cur) = scrape::review_count(p) else { problems.push(format!("no count for {}", slug_name)); continue };
             let tot = p.get("score").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
             let tod = p.get("numPointsToday").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
             let (lang, beem) = match slug_name.as_str() { 
@@ -1181,48 +1246,40 @@ async fn run_clozemaster_scraper(db: &str, uid: &str) -> anyhow::Result<()> {
                 "swh-eng" => ("SWAHILI", ""),
                 _ => (slug_name.as_str(), ""), 
             };
-            let (mut tom, mut n7) = (0, 0);
-            if id > 0 {
-                let api_url = format!("https://www.clozemaster.com/api/v1/lp/{}/more-stats", id);
-                let referer = format!("https://www.clozemaster.com/l/{}", slug_name);
-                if let Ok(api_res) = spin_sdk::http::send(Request::builder().method(Method::GET).uri(api_url)
-                    .header("User-Agent", ua)
-                    .header("Cookie", &sess)
-                    .header("X-CSRF-Token", fresh_csrf)
-                    .header("X-Requested-With", "XMLHttpRequest")
-                    .header("Accept", "*/*")
-                    .header("Referer", &referer)
-                    .header("Time-Zone-Offset-Hours", "-4")
-                    .header("sec-ch-ua-platform", "\"macOS\"")
-                    .header("sec-ch-ua", "\"Chromium\";v=\"146\", \"Not-A.Brand\";v=\"24\", \"Google Chrome\";v=\"146\"")
-                    .header("sec-ch-ua-mobile", "?0")
-                    .body(String::new())?).await {
-                    let api_json: serde_json::Value = serde_json::from_str(&String::from_utf8(api_res.into_body().collect().await.map_err(|_| anyhow::anyhow!("body"))?.to_bytes().to_vec())?)?;
-                    if let Some(f) = api_json.get("reviewForecast") {
-                        let (parsed_tom, parsed_n7) = parse_review_forecast(f);
-                        tom = parsed_tom;
-                        n7 = parsed_n7;
-                    }
-                }
-            }
+            let forecast = if id > 0 { fetch_forecast(id, &slug_name, ua, &sess, fresh_csrf).await } else { None };
+            if forecast.is_none() { println!("clozemaster: no forecast for {}; keeping the last one", slug_name); }
+            let (tom, n7) = forecast.unwrap_or((0, 0));
             let rs = conn.query("SELECT current_reviews, (beeminder_last_sync AT TIME ZONE 'UTC')::TEXT FROM language_stats WHERE user_id = $1 AND language_name = $2", &[ParameterValue::Str(uid.to_string()), ParameterValue::Str(lang.to_uppercase())]).await?.collect().await?;
             let (mut prev, mut lsync) = (-1, String::new());
             if !rs.is_empty() { prev = match &rs[0][0] { DbValue::Int32(i) => *i, _ => -1 }; lsync = match &rs[0][1] { DbValue::Str(s) => s.clone(), _ => String::new() }; }
             let mut compl = tod; if lang == "ARABIC" { compl = (tod as f64 / 16.0) as i32; }
-            conn.execute("INSERT INTO language_stats (user_id, language_name, current_reviews, tomorrow_reviews, next_7_days_reviews, beeminder_slug, daily_completions, last_points, total_points, last_updated) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, CURRENT_TIMESTAMP) ON CONFLICT (user_id, language_name) DO UPDATE SET current_reviews = EXCLUDED.current_reviews, tomorrow_reviews = EXCLUDED.tomorrow_reviews, next_7_days_reviews = EXCLUDED.next_7_days_reviews, beeminder_slug = EXCLUDED.beeminder_slug, daily_completions = EXCLUDED.daily_completions, last_points = EXCLUDED.last_points, total_points = EXCLUDED.total_points, last_updated = CURRENT_TIMESTAMP", &[ParameterValue::Str(uid.to_string()), ParameterValue::Str(lang.to_uppercase()), ParameterValue::Int32(cur), ParameterValue::Int32(tom), ParameterValue::Int32(n7), ParameterValue::Str(beem.to_string()), ParameterValue::Int32(compl), ParameterValue::Int32(tot), ParameterValue::Int32(tot)]).await?;
+            // A changed count clears the push stamp, and only a successful push sets it again:
+            // a push that fails or never runs is retried by the next sync.
+            conn.execute("INSERT INTO language_stats (user_id, language_name, current_reviews, tomorrow_reviews, next_7_days_reviews, beeminder_slug, daily_completions, last_points, total_points, last_updated) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, CURRENT_TIMESTAMP) \
+                ON CONFLICT (user_id, language_name) DO UPDATE SET current_reviews = EXCLUDED.current_reviews, \
+                tomorrow_reviews = CASE WHEN $10 THEN EXCLUDED.tomorrow_reviews ELSE language_stats.tomorrow_reviews END, \
+                next_7_days_reviews = CASE WHEN $10 THEN EXCLUDED.next_7_days_reviews ELSE language_stats.next_7_days_reviews END, \
+                beeminder_last_sync = CASE WHEN language_stats.current_reviews IS DISTINCT FROM EXCLUDED.current_reviews THEN NULL ELSE language_stats.beeminder_last_sync END, \
+                beeminder_slug = EXCLUDED.beeminder_slug, daily_completions = EXCLUDED.daily_completions, last_points = EXCLUDED.last_points, total_points = EXCLUDED.total_points, last_updated = CURRENT_TIMESTAMP", &[ParameterValue::Str(uid.to_string()), ParameterValue::Str(lang.to_uppercase()), ParameterValue::Int32(cur), ParameterValue::Int32(tom), ParameterValue::Int32(n7), ParameterValue::Str(beem.to_string()), ParameterValue::Int32(compl), ParameterValue::Int32(tot), ParameterValue::Int32(tot), ParameterValue::Boolean(forecast.is_some())]).await?;
             if !beem.is_empty() {
                 let now_ny = chrono::Utc::now().with_timezone(&chrono_tz::America::New_York);
                 let today_ny = now_ny.format("%Y-%m-%d").to_string();
                 let already_synced = if lsync.is_empty() { false } else { match chrono::NaiveDateTime::parse_from_str(lsync.split('.').next().unwrap_or(""), "%Y-%m-%d %H:%M:%S") { Ok(ndt) => chrono::Utc.from_utc_datetime(&ndt).with_timezone(&chrono_tz::America::New_York).format("%Y-%m-%d").to_string() == today_ny, Err(_) => false } };
                 if cur != prev || !already_synced {
-                    let comment = format!("Auto-synced from Clozemaster (Cloud) at {} | Tomorrow: {} | 7-day: {}", now_ny.format("%Y-%m-%d %H:%M"), tom, n7);
+                    let mut comment = format!("Auto-synced from Clozemaster (Cloud) at {}", now_ny.format("%Y-%m-%d %H:%M"));
+                    if forecast.is_some() { comment.push_str(&format!(" | Tomorrow: {} | 7-day: {}", tom, n7)); }
                     let rid = format!("{}-{}-{}-{}", uid, beem, today_ny, cur);
-                    if let Ok(_) = push_to_beeminder_idempotent(uid, beem, cur as f64, &comment, &rid, &conn).await { conn.execute("UPDATE language_stats SET beeminder_last_sync = CURRENT_TIMESTAMP WHERE user_id = $1 AND language_name = $2", &[ParameterValue::Str(uid.to_string()), ParameterValue::Str(lang.to_uppercase())]).await?; }
+match push_to_beeminder_idempotent(uid, beem, cur as f64, &comment, &rid, &conn).await {
+                        Ok(()) => { conn.execute("UPDATE language_stats SET beeminder_last_sync = CURRENT_TIMESTAMP WHERE user_id = $1 AND language_name = $2", &[ParameterValue::Str(uid.to_string()), ParameterValue::Str(lang.to_uppercase())]).await?; }
+                        Err(_) => problems.push(format!("push to {} failed", beem)),
+                    }
                 }
-                if let Ok(snap) = fetch_from_beeminder(uid, beem, &conn).await {
+                let snap = fetch_from_beeminder(uid, beem, &conn).await;
+                if snap.is_err() { problems.push(format!("could not read {}", beem)); }
+                if let Ok(snap) = snap {
                     let (mut sb, mut risk, rate) = (snap.safebuf, snap.risk, snap.rate);
                     let (mut road_today, mut due_today) = (snap.road_today, snap.due_today);
-                    if cur == 0 && tom == 0 && n7 == 0 { sb = 999; risk = "SAFE".to_string(); road_today = None; due_today = 0; }
+                    if cur == 0 && forecast == Some((0, 0)) { sb = 999; risk = "SAFE".to_string(); road_today = None; due_today = 0; }
                     // ParameterValue has no Null variant in spin-sdk 6: two UPDATE shapes.
                     match road_today {
                         Some(road) => { conn.execute("UPDATE language_stats SET safebuf = $1, derail_risk = $2, daily_rate = $3::FLOAT8::NUMERIC, beeminder_road_today = $4, beeminder_due_today = $5 WHERE user_id = $6 AND language_name = $7", &[ParameterValue::Int32(sb), ParameterValue::Str(risk.clone()), ParameterValue::Floating64(rate), ParameterValue::Int32(road as i32), ParameterValue::Int32(due_today), ParameterValue::Str(uid.to_string()), ParameterValue::Str(lang.to_uppercase())]).await?; }
@@ -1232,7 +1289,14 @@ async fn run_clozemaster_scraper(db: &str, uid: &str) -> anyhow::Result<()> {
             }
         }
     }
-    Ok(())
+    if !saw_arabic {
+        // Only a gap for a user who had Arabic before; not everyone studies it.
+        let had = conn.query("SELECT 1 FROM language_stats WHERE user_id = $1 AND language_name = 'ARABIC'", &[ParameterValue::Str(uid.to_string())]).await?.collect().await?;
+        if !had.is_empty() { problems.push("ara-eng is missing".to_string()); }
+    }
+    if problems.is_empty() { return Ok(()); }
+    println!("clozemaster sync: {}", problems.join("; "));
+    Err(anyhow::anyhow!("incomplete sync"))
 }
 
 /// Task 000617: what we need from the Beeminder goal JSON after a sync — the
@@ -1251,13 +1315,22 @@ fn ny_goal_daystamp() -> Option<i64> {
     now_ny.format("%Y%m%d").to_string().parse::<i64>().ok()
 }
 
+/// The stored Beeminder user name, or "me" (the token's owner) when none is stored. An
+/// encrypted blank counts as none.
+async fn beeminder_username(v: &DbValue) -> anyhow::Result<String> {
+    let name = match v { DbValue::Str(s) if !s.is_empty() => decrypt_token(s).await?, _ => String::new() };
+    Ok(if name.trim().is_empty() { "me".to_string() } else { name })
+}
+
 async fn fetch_from_beeminder(uid: &str, slug: &str, conn: &Connection) -> anyhow::Result<BeeGoalSnapshot> {
     let rs = conn.query("SELECT beeminder_token_encrypted, beeminder_user_encrypted FROM users WHERE pocket_id_sub = $1", &[ParameterValue::Str(uid.to_string())]).await?.collect().await?;
     if rs.is_empty() { return Err(anyhow::anyhow!("User")); }
     let tok = decrypt_token(match &rs[0][0] { DbValue::Str(s) => s, _ => "" }).await?;
-    let user = if let DbValue::Str(s) = &rs[0][1] { if !s.is_empty() { decrypt_token(s).await? } else { "me".to_string() } } else { "me".to_string() };
+    let user = beeminder_username(&rs[0][1]).await?;
     let res = spin_sdk::http::send(Request::builder().method(Method::GET).uri(format!("https://www.beeminder.com/api/v1/users/{}/goals/{}.json?auth_token={}", user, slug, tok)).body(String::new())?).await?;
-    let data: serde_json::Value = serde_json::from_str(&String::from_utf8(res.into_body().collect().await.map_err(|_| anyhow::anyhow!("body"))?.to_bytes().to_vec())?)?;
+    let status = res.status().as_u16();
+    let body = String::from_utf8(res.into_body().collect().await.map_err(|_| anyhow::anyhow!("body"))?.to_bytes().to_vec())?;
+    let data = scrape::goal_json(status, &body).ok_or_else(|| anyhow::anyhow!("goal read failed: {}", status))?;
     let sb = data.get("safebuf").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
     let rate = data.get("rate").and_then(|v| v.as_f64()).unwrap_or(0.0);
     let risk = if sb <= 0 { "CRITICAL" } else if sb == 1 { "WARNING" } else if sb <= 3 { "CAUTION" } else { "SAFE" };
@@ -1287,16 +1360,37 @@ async fn fetch_from_beeminder(uid: &str, slug: &str, conn: &Connection) -> anyho
     Ok(BeeGoalSnapshot { safebuf: sb, risk: risk.to_string(), rate, road_today, due_today })
 }
 
-async fn push_to_beeminder_idempotent(uid: &str, slug: &str, val: f64, comment: &str, rid: &str, conn: &Connection) -> anyhow::Result<()> {
-    let rs = conn.query("SELECT beeminder_token_encrypted, beeminder_user_encrypted FROM users WHERE pocket_id_sub = $1", &[ParameterValue::Str(uid.to_string())]).await?.collect().await?;
-    if rs.is_empty() { return Err(anyhow::anyhow!("User")); }
-    let tok = decrypt_token(match &rs[0][0] { DbValue::Str(s) => s, _ => "" }).await?;
-    let user = if let DbValue::Str(s) = &rs[0][1] { if !s.is_empty() { decrypt_token(s).await? } else { "me".to_string() } } else { "me".to_string() };
+/// Why a datapoint did not reach Beeminder. Carries no address, token or answer text.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PushError {
+    /// Beeminder or the database could not be reached, or is busy: worth another try.
+    Retry,
+    /// No usable token, or Beeminder said no: the same push would fail again.
+    Final,
+}
+
+/// None when the datapoint is stored. 422 is a repeated requestid: already there.
+fn push_result(status: u16) -> Option<PushError> {
+    match status {
+        200..=299 | 422 => None,
+        408 | 429 | 500..=599 => Some(PushError::Retry),
+        _ => Some(PushError::Final),
+    }
+}
+
+async fn push_to_beeminder_idempotent(uid: &str, slug: &str, val: f64, comment: &str, rid: &str, conn: &Connection) -> Result<(), PushError> {
+    let retry = |_| PushError::Retry;
+    let rs = conn.query("SELECT beeminder_token_encrypted, beeminder_user_encrypted FROM users WHERE pocket_id_sub = $1", &[ParameterValue::Str(uid.to_string())]).await.map_err(retry)?.collect().await.map_err(retry)?;
+    let row = rs.first().ok_or(PushError::Final)?;
+    let tok = decrypt_token(match &row[0] { DbValue::Str(s) => s, _ => "" }).await.map_err(|_| PushError::Final)?;
+    let user = beeminder_username(&row[1]).await.map_err(|_| PushError::Final)?;
     let body = format!("auth_token={}&value={}&comment={}&requestid={}", tok, val, urlencoding::encode(comment), urlencoding::encode(rid));
-    let res = spin_sdk::http::send(Request::builder().method(Method::POST).uri(format!("https://www.beeminder.com/api/v1/users/{}/goals/{}/datapoints.json", user, slug)).header("content-type", "application/x-www-form-urlencoded").body(body)?).await?;
-    if res.status().as_u16() == 422 { return Ok(()); }
-    if !(200..300).contains(&res.status().as_u16()) { return Err(anyhow::anyhow!("Push fail: {}", res.status())); }
-    Ok(())
+    let req = Request::builder().method(Method::POST).uri(format!("https://www.beeminder.com/api/v1/users/{}/goals/{}/datapoints.json", user, slug)).header("content-type", "application/x-www-form-urlencoded").body(body).map_err(|_| PushError::Final)?;
+    let status = spin_sdk::http::send(req).await.map_err(|_| PushError::Retry)?.status().as_u16();
+    match push_result(status) {
+        None => Ok(()),
+        Some(e) => { println!("beeminder: push to {} answered {}", slug, status); Err(e) }
+    }
 }
 
 #[allow(dead_code)]
@@ -1304,7 +1398,7 @@ async fn push_to_beeminder(uid: &str, slug: &str, val: f64, comment: &str, conn:
     let rs = conn.query("SELECT beeminder_token_encrypted, beeminder_user_encrypted FROM users WHERE pocket_id_sub = $1", &[ParameterValue::Str(uid.to_string())]).await?.collect().await?;
     if rs.is_empty() { return Err(anyhow::anyhow!("User")); }
     let tok = decrypt_token(match &rs[0][0] { DbValue::Str(s) => s, _ => "" }).await?;
-    let user = if let DbValue::Str(s) = &rs[0][1] { if !s.is_empty() { decrypt_token(s).await? } else { "me".to_string() } } else { "me".to_string() };
+    let user = beeminder_username(&rs[0][1]).await?;
     let body = format!("auth_token={}&value={}&comment={}", tok, val, urlencoding::encode(comment));
     let res = spin_sdk::http::send(Request::builder().method(Method::POST).uri(format!("https://www.beeminder.com/api/v1/users/{}/goals/{}/datapoints.json", user, slug)).header("content-type", "application/x-www-form-urlencoded").body(body)?).await?;
     if !(200..300).contains(&res.status().as_u16()) { return Err(anyhow::anyhow!("Push: {}", res.status())); }
@@ -1928,58 +2022,32 @@ mod tests {
         assert_eq!(twilio_failure_summary(400, r#"{"code": "21211 +15551234567"}"#), "twilio_http_400");
     }
 
+    #[test]
+    fn push_answers_sort_into_stored_retry_and_final() {
+        for ok in [200, 201, 422] { assert_eq!(push_result(ok), None, "{ok}"); }
+        for again in [408, 429, 500, 502, 503] { assert_eq!(push_result(again), Some(PushError::Retry), "{again}"); }
+        for no in [301, 400, 401, 404] { assert_eq!(push_result(no), Some(PushError::Final), "{no}"); }
+    }
+
+    #[test]
+    fn only_a_spelled_out_no_is_a_live_run() {
+        for q in ["dry_run=1", "dry_run=true", "dry_run=True", "dry_run=yes", "dry_run", "key=x&dry_run="] { assert!(is_dry_run(Some(q)), "{q}"); }
+        for q in ["dry_run=0", "dry_run=False", "key=x", ""] { assert!(!is_dry_run(Some(q)), "{q}"); }
+        assert!(!is_dry_run(None));
+    }
+
     // --- kingdonb/mecris#337: html-escape 0.3 still decodes the Clozemaster dashboard props ---
     #[test]
     fn test_clozemaster_react_props_sample_decodes() {
         let html = r#"<div id="app" data-react-props="{&quot;languagePairings&quot;:[{&quot;id&quot;:123,&quot;slug&quot;:&quot;ara-eng&quot;,&quot;numReadyForReview&quot;:42,&quot;score&quot;:1000,&quot;numPointsToday&quot;:32},{&quot;id&quot;:&quot;456&quot;,&quot;slug&quot;:&quot;ell-eng&quot;,&quot;numReadyForReview&quot;:0}],&quot;title&quot;:&quot;Fluent &amp; Friends &#39;24 &lt;3&quot;}"></div><meta name="csrf-token" content="abc">"#;
-        let props = decode_react_props(html).expect("props decode");
+        let props = scrape::dashboard_props(html).expect("props decode");
         let pairings = props["languagePairings"].as_array().unwrap();
         assert_eq!(pairings.len(), 2);
         assert_eq!(pairings[0]["slug"], "ara-eng");
         assert_eq!(pairings[0]["numReadyForReview"], 42);
         assert_eq!(pairings[1]["id"], "456");
         assert_eq!(props["title"], "Fluent & Friends '24 <3");
-        assert!(decode_react_props("<html>no props here</html>").is_err());
-    }
-
-    #[test]
-    fn test_parse_review_forecast_with_objects() {
-        let forecast = json!([{"count": 5}, {"count": 3}, {"count": 2}, {"count": 1}, {"count": 1}, {"count": 1}, {"count": 0}]);
-        let (tom, n7) = parse_review_forecast(&forecast);
-        assert_eq!(tom, 5);
-        assert_eq!(n7, 13);
-    }
-
-    #[test]
-    fn test_parse_review_forecast_with_integers() {
-        let forecast = json!([4, 3, 2, 1, 1, 1, 1]);
-        let (tom, n7) = parse_review_forecast(&forecast);
-        assert_eq!(tom, 4);
-        assert_eq!(n7, 13);
-    }
-
-    #[test]
-    fn test_parse_review_forecast_empty() {
-        let forecast = json!([]);
-        let (tom, n7) = parse_review_forecast(&forecast);
-        assert_eq!(tom, 0);
-        assert_eq!(n7, 0);
-    }
-
-    #[test]
-    fn test_parse_review_forecast_not_array() {
-        let forecast = json!({});
-        let (tom, n7) = parse_review_forecast(&forecast);
-        assert_eq!(tom, 0);
-        assert_eq!(n7, 0);
-    }
-
-    #[test]
-    fn test_parse_review_forecast_mixed() {
-        let forecast = json!([{"count": 5}, 3, {"count": 2}, 1]);
-        let (tom, n7) = parse_review_forecast(&forecast);
-        assert_eq!(tom, 5);
-        assert_eq!(n7, 11);
+        assert!(scrape::dashboard_props("<html>no props here</html>").is_err());
     }
 
     // ---- Task 000617: Beeminder due-today (Python twin: services/beeminder_road.py) ----

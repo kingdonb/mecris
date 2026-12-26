@@ -60,6 +60,7 @@ CREATE TABLE IF NOT EXISTS language_stats (
     last_points INTEGER DEFAULT 0,
     total_points INTEGER DEFAULT 0,
     last_updated TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    beeminder_last_sync TIMESTAMP WITH TIME ZONE, -- last successful push; NULL = push due
     PRIMARY KEY (user_id, language_name)
 );
 

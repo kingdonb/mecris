@@ -127,6 +127,9 @@ if [[ -z "$NEON_DB_URL" ]]; then neon_ok=0; fail "NEON_DB_URL not found in $ENV_
 # A wrong key marked as this script's probe: refused, counted as 'probe', never 'bad_key'
 # (a bad_key refusal raises an urgent narrator item for the rest of the New York day).
 PROBE_KEY="verify-probe-not-the-key"
+# The service writes at most this many refusals per day, endpoint and reason
+# (outcome.rs REFUSAL_WRITES_PER_DAY), so a count already there cannot rise again today.
+REFUSAL_CAP=3
 burned_before=""
 probe_before=""
 if [[ "$neon_ok" == 1 ]]; then
@@ -147,14 +150,14 @@ check "webhook, forged signature" 403 "$(status -X POST -H 'X-Twilio-Signature: 
 
 if [[ "$neon_ok" == 1 ]]; then
     burned_after="$(neon refusals trigger-reminders burned_key)"
-    if [[ "$burned_before" =~ ^[0-9]+$ && "$burned_after" =~ ^[0-9]+$ ]] && (( burned_after >= burned_before + 2 )); then
+    if [[ "$burned_before" =~ ^[0-9]+$ && "$burned_after" =~ ^[0-9]+$ ]] && (( burned_after >= burned_before + 2 || (burned_after > 0 && burned_after >= REFUSAL_CAP) )); then
         echo "  ok    burned-key refusals counted in internal_refusals ($burned_before -> $burned_after today)"
     else
         # Only v0.3 counts refusals: an older service may still be answering.
         stop "burned-key refusals not counted in internal_refusals ('$burned_before' -> '$burned_after')"
     fi
     probe_after="$(neon refusals trigger-reminders probe)"
-    if [[ "$probe_before" =~ ^[0-9]+$ && "$probe_after" =~ ^[0-9]+$ ]] && (( probe_after >= probe_before + 1 )); then
+    if [[ "$probe_before" =~ ^[0-9]+$ && "$probe_after" =~ ^[0-9]+$ ]] && (( probe_after >= probe_before + 1 || (probe_after > 0 && probe_after >= REFUSAL_CAP) )); then
         echo "  ok    wrong-key probe counted as 'probe', not 'bad_key' ($probe_before -> $probe_after today)"
     else
         fail "wrong-key probe not counted as 'probe' ('$probe_before' -> '$probe_after'): it may have raised a bad_key alert"

@@ -72,14 +72,13 @@ def test_greek_mapping_safety():
     # The 'no goal' badge would appear if 'has_goal' is false.
     pass
 
-def test_cloud_sync_routing():
-    """Verify that /internal/cloud-sync is correctly routed and returns success."""
+def test_cloud_sync_reports_a_sync_that_did_not_happen():
+    """A user without Clozemaster credentials gets a failure the web page can show."""
     fake_header = {"Authorization": "Bearer TestUser fake-user-without-creds"}
     resp = requests.post(f"{BASE_URL}/internal/cloud-sync", headers=fake_header)
-    # This should return 200/success even if scraper fails internally, but routing must work
-    assert resp.status_code == 200
-    data = resp.json()
-    assert data["status"] == "success"
+    assert resp.status_code == 502
+    assert resp.json()["status"] == "error"
+    assert resp.json()["detail"], "the dashboard shows this field"
 
 def test_language_sorting():
     """Verify that languages with goals appear at the top."""
