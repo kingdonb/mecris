@@ -490,6 +490,16 @@ class BeeminderClient:
             slug = goal.get("slug", "")
             
             if risk in ["CRITICAL", "WARNING", "CAUTION"]:
+                road_known = (
+                    goal.get("beeminder_road_today") is not None
+                    and goal.get("yaw") is not None
+                )
+                due_today = goal.get("beeminder_due_today") or 0
+
+                # Skip CRITICAL goals whose road is known and nothing is due today
+                if risk == "CRITICAL" and road_known and due_today == 0:
+                    continue
+
                 # Determine urgency and message
                 if risk == "CRITICAL":
                     urgency = "IMMEDIATE"
@@ -517,7 +527,12 @@ class BeeminderClient:
                 target = goal.get("target_value", 0)
                 
                 needed = max(0, target - current)
-                suggested_action = f"Add {needed:.1f} units" if needed > 0 else "Data entry required"
+                if needed > 0:
+                    suggested_action = f"Add {needed:.1f} units"
+                elif road_known and due_today == 0:
+                    suggested_action = "No action required today"
+                else:
+                    suggested_action = "Data entry required"
                 
                 emergencies.append({
                     "goal_slug": slug,
