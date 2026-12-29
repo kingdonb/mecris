@@ -10,6 +10,8 @@ All notable changes to Mecris are documented here.
 
 ### Fixed
 
+- **The Android app now reads and shows today's live steps whenever you open or resume it.** Local Health Connect reads were skipped behind the 5-minute cloud cache check and the 30-second resume debounce, step count was hidden inside Sovereign Brain Lab instead of on the main dashboard (so indoor steps without a `DistanceRecord` left `TODAY'S DISTANCE` unchanged), and `MajestyCakeWidget` / `MomentumVisualizer` ignored local walk completion when the cloud aggregate status was still behind. `MainActivity` now always reads local Health Connect on launch and resume (without triggering extra cloud uploads), displays a `TODAY'S STEPS (GOAL: 2,000)` odometer on the dashboard, reconciles local walk completion into the daily status and momentum orb, and runs `uploadWalk` before refreshing aggregate status on `FORCE SYNC`.
+- **`BeeminderClient.get_emergencies()` skips not-due `CRITICAL` goals and fixes `suggested_action`** (#431). Goals with a known road and `beeminder_due_today == 0` no longer raise `CRITICAL` emergencies, and `WARNING`/`CAUTION` alerts report `"No action required today"` instead of `"Data entry required"` when nothing is due today.
 - **The Python server no longer turns a failed Clozemaster read into 0 reviews.** When the dashboard cannot be loaded, or has no usable count for a language, that language is skipped: nothing is pushed to Beeminder or stored, and the last known count stays. A real 0 is still pushed. The cloud sync has done this since 0.3.1.
 
 ## [0.3.1] — 2026-12-25 — Say when something did not happen
