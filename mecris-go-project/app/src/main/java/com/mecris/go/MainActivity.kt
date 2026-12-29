@@ -418,13 +418,22 @@ fun MecrisDashboard(
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
+                // Always read fresh local Health Connect data when the app comes to the foreground
+                // (pure on-device read; does not trigger a cloud upload).
+                scope.launch {
+                    try {
+                        walkData = healthManager.fetchRecentWalkData()
+                    } catch (e: Exception) {
+                        Log.w("MecrisDashboard", "Resume Health Connect read failed: ${e.message}")
+                    }
+                }
                 val now = System.currentTimeMillis()
                 if (now - lastResumeRefresh > 30000L) { // 30 second debounce
                     Log.d("MecrisDashboard", "Activity resumed, triggering surgical refresh")
                     lastResumeRefresh = now
                     onRefreshRequested()
                 } else {
-                    Log.d("MecrisDashboard", "Activity resumed, skipping refresh (debounced)")
+                    Log.d("MecrisDashboard", "Activity resumed, skipping network refresh (debounced)")
                 }
             }
         }
@@ -448,9 +457,6 @@ fun MecrisDashboard(
     }
 
     val forceSync = {
-        // Trigger parent refresh which will bypass cache
-        onRefreshRequested()
-        
         scope.launch {
             isLoading = true
             syncStatus = "Syncing..."
@@ -506,6 +512,9 @@ fun MecrisDashboard(
 
                             syncStatus = "Success"
                             lastSyncTime = LocalDateTime.now().format(DateTimeFormatter.ofPattern("HH:mm"))
+                            // Refresh cloud aggregate status AFTER upload succeeds so the dashboard
+                            // reflects the newly persisted walk instead of racing ahead of uploadWalk.
+                            onRefreshRequested()
                         } else {
                             syncStatus = "Error: ${walkResponse.code()}"
                             Log.e("MecrisDashboard", "Sync failed with code: ${walkResponse.code()}")
@@ -533,15 +542,22 @@ fun MecrisDashboard(
             Log.d("MecrisDashboard", "Skipping full refresh: surgical update in progress")
             return@LaunchedEffect
         }
+
+        // Always read fresh on-device Health Connect data on open, even when the remote
+        // dashboard cache is still fresh (< 5m).
+        try {
+            walkData = healthManager.fetchRecentWalkData()
+        } catch (e: Exception) {
+            Log.w("MecrisDashboard", "Local Health Connect read failed: ${e.message}")
+        }
+
         val isStale = persistenceManager.isCacheStale()
-        // Only skip if this is the initial launch AND cache is fresh
+        // Only skip remote fetch if this is the initial launch AND cache is fresh
         if (refreshTrigger == 0 && !isStale) {
-            Log.d("MecrisDashboard", "Initial launch with fresh cache, skipping fetch.")
+            Log.d("MecrisDashboard", "Initial launch with fresh cache, skipping remote fetch.")
             isFetching = false
             return@LaunchedEffect
         }
-
-        walkData = healthManager.fetchRecentWalkData()
         
         if (authState !is AuthState.Authenticated) {
             isFetching = false
@@ -903,7 +919,9 @@ fun MainNeuralDashboard(
         }
     }
 
-    MajestyCakeWidget(status = aggregateStatus)
+    val effectiveAggregateStatus = reconcileLocalWalkStatus(aggregateStatus, walkData)
+
+    MajestyCakeWidget(status = effectiveAggregateStatus)
 
     Text(
         text = "SYSTEM MOMENTUM",
@@ -915,11 +933,11 @@ fun MainNeuralDashboard(
             .fillMaxWidth()
             .height(200.dp)
     ) {
-        val momentumValue = calculateMomentum(isFetching, aggregateStatus, walkData)
-        val orbState = momentumOrbState(momentumValue, isAllClear = aggregateStatus?.all_clear == true)
+        val momentumValue = calculateMomentum(isFetching, effectiveAggregateStatus, walkData)
+        val orbState = momentumOrbState(momentumValue, isAllClear = effectiveAggregateStatus?.all_clear == true)
         val isStable = orbState == MomentumOrbState.STABLE || orbState == MomentumOrbState.ALL_CLEAR
 
-        MomentumVisualizer(momentum = momentumValue, isAllClear = aggregateStatus?.all_clear == true, overrideColor = if (isFetching) Color.White else null)
+        MomentumVisualizer(momentum = momentumValue, isAllClear = effectiveAggregateStatus?.all_clear == true, overrideColor = if (isFetching) Color.White else null)
 
         Column(modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 8.dp),
                horizontalAlignment = Alignment.CenterHorizontally) {
@@ -1061,6 +1079,17 @@ fun MainNeuralDashboard(
     SystemPulseCard(rows = SystemPulse.rows(aggregateStatus))
 
     Spacer(modifier = Modifier.height(8.dp))
+    val todaySteps = walkData?.totalSteps ?: 0L
+    OdometerView(
+        value = todaySteps.toDouble(),
+        label = "TODAY'S STEPS (GOAL: 2,000)",
+        symbol = "",
+        suffix = "STEPS",
+        digitColor = if (todaySteps >= 2000L) Color(0xFF00C853) else Color(0xFF00E5FF),
+        digits = 5,
+        decimalPlaces = 0
+    )
+
     val miles = (walkData?.totalDistanceMeters ?: 0.0) / 1609.34
     OdometerView(
         value = miles,
@@ -1627,6 +1656,28 @@ fun SystemHealthScreen(
 /** Three-state model for the MomentumVisualizer orb — testable without Compose. */
 enum class MomentumOrbState { DEBT, STABLE, ALL_CLEAR }
 
+/**
+ * Merges fresh on-device Health Connect walk progress into the cloud aggregate status so the
+ * dashboard immediately reflects a completed walk (>= 2000 steps or inferred walking session)
+ * without waiting for a background cloud upload.
+ */
+fun reconcileLocalWalkStatus(
+    aggregateStatus: com.mecris.go.sync.AggregateStatusResponseDto?,
+    walkData: WalkDataSummary?
+): com.mecris.go.sync.AggregateStatusResponseDto? {
+    if (aggregateStatus == null) return null
+    val localWalkSatisfied = walkData?.isWalkInferred == true || (walkData?.totalSteps ?: 0L) >= 2000L
+    if (!localWalkSatisfied || aggregateStatus.components.walk) return aggregateStatus
+
+    val updatedGoalsMet = (aggregateStatus.goals_met + 1).coerceAtMost(aggregateStatus.total_goals)
+    return aggregateStatus.copy(
+        goals_met = updatedGoalsMet,
+        score = "$updatedGoalsMet/${aggregateStatus.total_goals}",
+        all_clear = updatedGoalsMet >= aggregateStatus.total_goals,
+        components = aggregateStatus.components.copy(walk = true)
+    )
+}
+
 /** Calculates momentum value from aggregate status and walk data (matches Web parity). */
 fun calculateMomentum(
     isFetching: Boolean,
@@ -1634,14 +1685,15 @@ fun calculateMomentum(
     walkData: WalkDataSummary?
 ): Float {
     if (isFetching) return 0.5f
-    if (aggregateStatus?.all_clear == true) return 1.0f
+    val effectiveStatus = reconcileLocalWalkStatus(aggregateStatus, walkData)
+    if (effectiveStatus?.all_clear == true) return 1.0f
 
-    val satisfiedCount = aggregateStatus?.goals_met ?: run {
+    val satisfiedCount = effectiveStatus?.goals_met ?: run {
         // Fallback when aggregate status is not yet available: evaluate walk heuristics
         val hasWalked = walkData?.isWalkInferred == true || (walkData?.totalSteps ?: 0L) >= 2000
         if (hasWalked) 1 else 0
     }
-    val totalCount = aggregateStatus?.total_goals ?: 3
+    val totalCount = effectiveStatus?.total_goals ?: 3
     val ratio = satisfiedCount.toFloat() / totalCount.toFloat()
 
     // >= 50% of goals satisfied (e.g. 2/3) produces 0.6f (STABLE / Green Orb)

@@ -92,4 +92,117 @@ class MomentumVisualizerTest {
         assertEquals(0.3f, momentum, 0.001f)
         assertEquals(MomentumOrbState.DEBT, momentumOrbState(momentum, isAllClear = false))
     }
+
+    @Test
+    fun `reconcileLocalWalkStatus promotes walk component when local Health Connect crosses 2000 steps`() {
+        val aggregate = com.mecris.go.sync.AggregateStatusResponseDto(
+            all_clear = false,
+            score = "0/3",
+            goals_met = 0,
+            total_goals = 3,
+            components = com.mecris.go.sync.AggregateComponentsDto(walk = false, arabic = false, greek = false)
+        )
+        val localWalk = com.mecris.go.health.WalkDataSummary(
+            totalSteps = 2045L,
+            totalDistanceMeters = 1231.0,
+            distanceSource = "Health Connect (Deduplicated)",
+            walkingSessionsCount = 0,
+            hasExerciseRoutes = false,
+            routePointCount = 0,
+            isWalkInferred = true,
+            startTime = java.time.Instant.now(),
+            consentableSessionId = null
+        )
+
+        val reconciled = reconcileLocalWalkStatus(aggregate, localWalk)!!
+        assertEquals("1/3", reconciled.score)
+        assertEquals(1, reconciled.goals_met)
+        assertEquals(false, reconciled.all_clear)
+        assertEquals(true, reconciled.components.walk)
+    }
+
+    @Test
+    fun `reconcileLocalWalkStatus triggers all_clear when local walk completes final goal`() {
+        val aggregate = com.mecris.go.sync.AggregateStatusResponseDto(
+            all_clear = false,
+            score = "2/3",
+            goals_met = 2,
+            total_goals = 3,
+            components = com.mecris.go.sync.AggregateComponentsDto(walk = false, arabic = true, greek = true)
+        )
+        val localWalk = com.mecris.go.health.WalkDataSummary(
+            totalSteps = 2100L,
+            totalDistanceMeters = 1400.0,
+            distanceSource = "Health Connect (Deduplicated)",
+            walkingSessionsCount = 0,
+            hasExerciseRoutes = false,
+            routePointCount = 0,
+            isWalkInferred = true,
+            startTime = java.time.Instant.now(),
+            consentableSessionId = null
+        )
+
+        val reconciled = reconcileLocalWalkStatus(aggregate, localWalk)!!
+        assertEquals("3/3", reconciled.score)
+        assertEquals(3, reconciled.goals_met)
+        assertEquals(true, reconciled.all_clear)
+        assertEquals(true, reconciled.components.walk)
+
+        val momentum = calculateMomentum(isFetching = false, aggregateStatus = aggregate, walkData = localWalk)
+        assertEquals(1.0f, momentum, 0.001f)
+    }
+
+    @Test
+    fun `reconcileLocalWalkStatus does not double count when cloud already marks walk complete`() {
+        val aggregate = com.mecris.go.sync.AggregateStatusResponseDto(
+            all_clear = false,
+            score = "1/3",
+            goals_met = 1,
+            total_goals = 3,
+            components = com.mecris.go.sync.AggregateComponentsDto(walk = true, arabic = false, greek = false)
+        )
+        val localWalk = com.mecris.go.health.WalkDataSummary(
+            totalSteps = 2500L,
+            totalDistanceMeters = 1800.0,
+            distanceSource = "Health Connect (Deduplicated)",
+            walkingSessionsCount = 1,
+            hasExerciseRoutes = false,
+            routePointCount = 0,
+            isWalkInferred = true,
+            startTime = java.time.Instant.now(),
+            consentableSessionId = null
+        )
+
+        val reconciled = reconcileLocalWalkStatus(aggregate, localWalk)!!
+        assertEquals("1/3", reconciled.score)
+        assertEquals(1, reconciled.goals_met)
+        assertEquals(false, reconciled.all_clear)
+    }
+
+    @Test
+    fun `reconcileLocalWalkStatus leaves status unchanged when local steps are under 2000`() {
+        val aggregate = com.mecris.go.sync.AggregateStatusResponseDto(
+            all_clear = false,
+            score = "0/3",
+            goals_met = 0,
+            total_goals = 3,
+            components = com.mecris.go.sync.AggregateComponentsDto(walk = false, arabic = false, greek = false)
+        )
+        val localWalk = com.mecris.go.health.WalkDataSummary(
+            totalSteps = 1965L,
+            totalDistanceMeters = 1231.0,
+            distanceSource = "Health Connect (Deduplicated)",
+            walkingSessionsCount = 0,
+            hasExerciseRoutes = false,
+            routePointCount = 0,
+            isWalkInferred = false,
+            startTime = java.time.Instant.now(),
+            consentableSessionId = null
+        )
+
+        val reconciled = reconcileLocalWalkStatus(aggregate, localWalk)!!
+        assertEquals("0/3", reconciled.score)
+        assertEquals(0, reconciled.goals_met)
+        assertEquals(false, reconciled.components.walk)
+    }
 }
