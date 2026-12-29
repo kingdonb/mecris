@@ -64,7 +64,7 @@ jobs:
           rustup target add wasm32-wasip1
 
       - name: Cache Rust Build Artifacts
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2+ latest master
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2+ latest master
 
       - name: Cache Spin & Python Dependencies
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6+ latest main
@@ -144,7 +144,7 @@ jobs:
           subject-path: "release-assets/*"
 
       - name: Create Release
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3+ latest master
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3+ latest master
         with:
           files: release-assets/*
           generate_release_notes: true
