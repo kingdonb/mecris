@@ -4,6 +4,10 @@ All notable changes to Mecris are documented here.
 
 ## [Unreleased]
 
+## [0.3.2] — 2026-12-28 — Live local steps on the phone, read-only House MCP, and honest failures
+
+The Android app now reads and displays fresh on-device Health Connect steps whenever you open or resume it—reconciling local walk completion into the daily status without extra cloud uploads—and fixes the `FORCE SYNC` upload-before-fetch order. This release also adds the read-only `house_mcp.py` server, stops the Python Clozemaster sync from turning failed reads into zero, and prevents not-due Beeminder goals from raising false `CRITICAL` emergencies. No database migration is needed. Android versionCode 43.
+
 ### Added
 
 - **`house_mcp.py`: five readings over MCP that cannot write.** A second, small server beside `mcp_server.py`, for a chat that should see the numbers and nothing else: recent usage, Groq status and month, Claude plan, and system health. Every database session is read-only. From the env file it takes only the database address and the user. Notes and process error texts are left out, a caller cannot ask for another user, and a database fault is reported as a fault, not as an empty reading. It speaks stdio, or HTTP on this computer with `--http PORT`. `mcp_server.py` and its tools are unchanged.

@@ -3,8 +3,8 @@
 > **Mission**: a personal accountability system that tells the truth about your goals, your budget and itself, and nags only when it should.
 
 ## Current Status
-- **Version**: v0.3.1 (2026-12-25)
-- **Current release**: v0.3.1 (Android versionCode 42 + Spin API). The refresh epic is [#360](https://github.com/kingdonb/mecris/issues/360).
+- **Version**: v0.3.2 (2026-12-28)
+- **Current release**: v0.3.2 (Android versionCode 43 + Spin API). The refresh epic is [#360](https://github.com/kingdonb/mecris/issues/360).
 - **Claude**: Ultra plan, a subscription grant running to about 2027-05-13. Usage credits stay off.
 - **Cloud reminders**: the `trigger-reminders` cron is removed while WhatsApp is off (Meta disabled the business account on 2026-11-14, see [#363](https://github.com/kingdonb/mecris/issues/363)). Reminders come from the phone.
 
