@@ -4,6 +4,20 @@ All notable changes to Mecris are documented here.
 
 ## [Unreleased]
 
+## [0.3.3] — 2026-12-29 — Walk transparency, worker pulse status, and Python 3.14
+
+The Android dashboard now explains where today's walk numbers came from (`#62`), the background worker reports its last run into the `ANDROID CLIENT` system pulse (`#395`), and the Python toolchain moves to 3.14 (`#338`). No database migration is needed. Android versionCode 44.
+
+### Added
+
+- **Android walk transparency (`#62`, PR #398):** Under the momentum orb, the dashboard now shows walking session count, GPS route detection (`GPS ROUTE: N POINTS` or `NONE`), and distance source (`HEALTH CONNECT (WORKOUTS)`, `ESTIMATED FROM STEPS` in yellow, or `DISTANCE: OPTED OUT`), and splits the red telemetry banner into `HEALTH CONNECT UNAVAILABLE` vs `HEALTH TELEMETRY OFFLINE`.
+- **Android worker status in the system pulse (`#395`, PR #400):** `WalkHeuristicsWorker` records its last run outcome and phases (`contracts/spin_heartbeat_request.json`) and sends it on the next heartbeat; Spin (`POST /heartbeat`) persists `last_status` and `last_error` in `scheduler_election`.
+- **`INTERNAL_API_KEY` blast radius and rotation runbook** (`#402`) in `mecris-go-spin/DEPLOYMENT.md` and `docs/RELEASE_PROCESS.md`.
+
+### Changed
+
+- **Python 3.14** (`.python-version`, `#338`) and rolled-up pinned SHA dependency updates for GitHub Actions and `docker/hcat.Dockerfile` (`#434`).
+
 ## [0.3.2] — 2026-12-28 — Live local steps on the phone, read-only House MCP, and honest failures
 
 The Android app now reads and displays fresh on-device Health Connect steps whenever you open or resume it—reconciling local walk completion into the daily status without extra cloud uploads—and fixes the `FORCE SYNC` upload-before-fetch order. This release also adds the read-only `house_mcp.py` server, stops the Python Clozemaster sync from turning failed reads into zero, and prevents not-due Beeminder goals from raising false `CRITICAL` emergencies. No database migration is needed. Android versionCode 43.
