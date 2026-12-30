@@ -408,6 +408,8 @@ fun MecrisDashboard(
                             }
                         }
                     }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     Log.w("MecrisDashboard", "Failed to pre-fetch profile: ${e.message}")
                 }
@@ -427,6 +429,8 @@ fun MecrisDashboard(
                 scope.launch {
                     try {
                         walkData = healthManager.fetchRecentWalkData()
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
                     } catch (e: Exception) {
                         Log.w("MecrisDashboard", "Resume Health Connect read failed: ${e.message}")
                     }
@@ -551,6 +555,8 @@ fun MecrisDashboard(
         // dashboard cache is still fresh (< 5m).
         try {
             walkData = healthManager.fetchRecentWalkData()
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.w("MecrisDashboard", "Local Health Connect read failed: ${e.message}")
         }
@@ -624,6 +630,8 @@ fun MecrisDashboard(
                     Log.e("MecrisDashboard", "Failed to fetch remote data: $detail")
                     fetchError = detail
                     syncStatus = "Error"
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     Log.e("MecrisDashboard", "Failed to fetch remote data: ${e.message}")
                     fetchError = e.message ?: "Unknown error"
@@ -637,6 +645,8 @@ fun MecrisDashboard(
                 isLoading = false
                 syncStatus = if (authState is AuthState.Authenticated) "Network Error" else "Auth Required"
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.e("MecrisDashboard", "Auth refresh failed: ${e.message}")
             isFetching = false
@@ -980,9 +990,9 @@ fun MainNeuralDashboard(
         verticalAlignment = Alignment.CenterVertically
     ) {
         // System Health Indicator
-        if (homeServerActive != null) {
-            val statusColor = if (homeServerActive!!) Color(0xFF00C853) else Color(0xFFFFD600)
-            val statusLabel = if (homeServerActive!!) "HOME: ONLINE" else "CLOUD: AUTONOMOUS"
+        homeServerActive?.let { active ->
+            val statusColor = if (active) Color(0xFF00C853) else Color(0xFFFFD600)
+            val statusLabel = if (active) "HOME: ONLINE" else "CLOUD: AUTONOMOUS"
             Surface(
                 color = statusColor.copy(alpha = 0.2f),
                 shape = RoundedCornerShape(4.dp),
@@ -1510,7 +1520,6 @@ fun SystemHealthScreen(
             Spacer(modifier = Modifier.height(8.dp))
             Button(
                 onClick = { auth.authenticateWithPasskey(authResultLauncher) },
-                enabled = authState !is AuthState.Loading,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text("Sign In with Pocket ID")
@@ -1525,7 +1534,6 @@ fun SystemHealthScreen(
             Spacer(modifier = Modifier.height(8.dp))
             Button(
                 onClick = { auth.authenticateWithPasskey(authResultLauncher) },
-                enabled = authState !is AuthState.Loading,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text("Sign In with Pocket ID")

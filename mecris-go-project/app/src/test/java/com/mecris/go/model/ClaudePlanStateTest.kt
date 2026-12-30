@@ -91,7 +91,7 @@ class ClaudePlanStateTest {
         assertEquals("available", view.state)
         assertFalse(view.stale)
         assertEquals(23.5, view.weeklyPct!!, 0.0)
-        assertEquals("24", formatPct0(view.weeklyPct!!))
+        assertEquals("24", formatPct0(view.weeklyPct))
         assertEquals("Mon 4:00 AM", view.weeklyResetsLabel)
         assertEquals(listOf("weekly_all", "session"), view.freshWindowKinds)
         assertEquals(6L, view.ageMinutes) // 6m 59.88s, floored
@@ -178,7 +178,7 @@ class ClaudePlanStateTest {
         val agg = gson.fromJson(contract("spin_aggregate_status_full.json"), AggregateStatusResponseDto::class.java)
         val view = ClaudePlanState.derive(agg.claude_plan, now)
         assertEquals(agg.claude_plan!!.summary_line, view.summaryLine)
-        assertEquals(agg.claude_plan!!.age_minutes, view.ageMinutes)
+        assertEquals(agg.claude_plan.age_minutes, view.ageMinutes)
     }
 
     @Test

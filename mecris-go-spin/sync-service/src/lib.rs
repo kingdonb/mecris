@@ -1485,7 +1485,8 @@ async fn decrypt_token(enc_hex: &str) -> anyhow::Result<String> {
     let enc_bytes = hex::decode(enc_hex.trim())?;
     if enc_bytes.len() < 12 { return Err(anyhow::anyhow!("Short")); }
     let (nonce, ct) = enc_bytes.split_at(12);
-    let dec = cipher.decrypt(Nonce::from_slice(nonce), ct).map_err(|_| anyhow::anyhow!("Dec fail"))?;
+    let nonce_arr: [u8; 12] = nonce.try_into().map_err(|_| anyhow::anyhow!("Nonce len"))?;
+    let dec = cipher.decrypt(&Nonce::from(nonce_arr), ct).map_err(|_| anyhow::anyhow!("Dec fail"))?;
     Ok(String::from_utf8(dec)?)
 }
 
@@ -1494,7 +1495,7 @@ async fn encrypt_token(plain: &str) -> anyhow::Result<String> {
     let key_bytes = hex::decode(key_str.trim())?;
     let cipher = Aes256Gcm::new_from_slice(&key_bytes)?;
     let mut nonce = [0u8; 12]; getrandom::fill(&mut nonce).map_err(|_| anyhow::anyhow!("rand"))?;
-    let ct = cipher.encrypt(Nonce::from_slice(&nonce), plain.as_bytes()).map_err(|_| anyhow::anyhow!("Enc fail"))?;
+    let ct = cipher.encrypt(&Nonce::from(nonce), plain.as_bytes()).map_err(|_| anyhow::anyhow!("Enc fail"))?;
     let mut comb = nonce.to_vec(); comb.extend_from_slice(&ct);
     Ok(hex::encode(comb))
 }
