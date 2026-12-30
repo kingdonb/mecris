@@ -4,6 +4,19 @@ All notable changes to Mecris are documented here.
 
 ## [Unreleased]
 
+## [0.3.4] — 2026-12-29 — AGP 9.5.3, clean coroutine cancellation, and zero-warning builds
+
+Upgrades Android Gradle Plugin to `9.5.3` for Android Studio Rabbit 3, fixes swallowed `CancellationException` errors during `MainActivity` startup/resume refreshes, and clears upcoming Kotlin (`KTLC-365`) and Rust (`Nonce::from_slice`) compiler warnings. No database migration is needed. Android versionCode 45.
+
+### Changed
+
+- **Android Gradle Plugin `9.5.3`** (`#436`) in `mecris-go-project/gradle/libs.versions.toml`.
+
+### Fixed
+
+- **Android `MainActivity` coroutines rethrow `CancellationException`** (`#437`): Prevents cancelled initial `LaunchedEffect(0)` refreshes on resume from logging spurious Health Connect / auth errors or flashing `Auth Error`.
+- **Cleared Kotlin `KTLC-365` / unnecessary `!!` warnings and Rust `Nonce::from_slice` deprecation warnings** (`#437`).
+
 ## [0.3.3] — 2026-12-29 — Walk transparency, worker pulse status, and Python 3.14
 
 The Android dashboard now explains where today's walk numbers came from (`#62`), the background worker reports its last run into the `ANDROID CLIENT` system pulse (`#395`), and the Python toolchain moves to 3.14 (`#338`). No database migration is needed. Android versionCode 44.
