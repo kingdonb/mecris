@@ -4,6 +4,18 @@ All notable changes to Mecris are documented here.
 
 ## [Unreleased]
 
+## [0.3.5] — 2027-01-01 — The Python 3.14 lockfile
+
+Completes the move to Python 3.14 that 0.3.3 started. 0.3.3 pointed `.python-version` at 3.14 while `uv.lock` still pinned `pydantic-core` 2.33.2, which has no 3.14 wheel and does not compile there, so in 0.3.3 and 0.3.4 `uv run` could not build a 3.14 environment and the local MCP server did not start. Python stays at 3.14, the lock now matches it, and a test keeps the two together. Android, Spin and web carry only the version bump. No database migration is needed. Android versionCode 46.
+
+### Added
+
+- **`tests/test_lockfile_python_compat.py`** fails when a package in `uv.lock` ships wheels but none for the Python in `.python-version`. CI installs from `requirements.txt`, so it passed on the 3.14 bump without ever reading the lock; the next Python bump gets checked against the lock in its own pull request.
+
+### Fixed
+
+- **The local MCP server starts on Python 3.14** (follow-up to `#338`). `uv.lock` moves to releases with 3.14 wheels: `pydantic` 2.14.4 (`pydantic-core` 2.50.5), `aiohttp` 3.14.5 and `markupsafe` 3.0.4, with the `typing-extensions`, `typing-inspection` and `yarl` updates they bring. To pick it up, update the checkout and reconnect the MCP server; `uv run` rebuilds the environment by itself.
+
 ## [0.3.4] — 2026-12-29 — AGP 9.5.3, clean coroutine cancellation, and zero-warning builds
 
 Upgrades Android Gradle Plugin to `9.5.3` for Android Studio Rabbit 3, fixes swallowed `CancellationException` errors during `MainActivity` startup/resume refreshes, and clears upcoming Kotlin (`KTLC-365`) and Rust (`Nonce::from_slice`) compiler warnings. No database migration is needed. Android versionCode 45.
